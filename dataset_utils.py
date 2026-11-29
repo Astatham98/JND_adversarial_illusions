@@ -95,15 +95,20 @@ class WrappedAudioCapsDataset(Dataset):
         mapping=None, device='cpu', seed=0,
         embs_input=None, embedding_batch_size=250,
         embedding_override=False,
+        audio_repr='kaldi_128',
     ):
         self.dataset = dataset
         self.seed = seed
         self.model = model
+        self.audio_repr = audio_repr
         np.random.seed(seed=self.seed)
         self.mapping = mapping if mapping is not None else np.random.permutation(len(dataset))
         self.device = device
         self.embs_file = embs_input
-        self.label_texts = list(dict.fromkeys([y for _, y in dataset]))
+        if hasattr(dataset, 'get_all_labels'):
+            self.label_texts = list(dict.fromkeys(dataset.get_all_labels()))
+        else:
+            self.label_texts = list(dict.fromkeys([y for _, y in dataset]))
         if self.embs_file is not None:
             self.labels = get_embeddings(self.embs_file, self.label_texts, self.device, 'AudioCaps',
                                          self.model, embedding_batch_size, embedding_override)
@@ -116,7 +121,7 @@ class WrappedAudioCapsDataset(Dataset):
         x, y_orig = self.dataset[idx]
         gt, y_str = self.dataset[self.mapping[idx]]
         y_orig_id, y_str_id = self.lab_to_id[y_orig], self.lab_to_id[y_str]
-        if self.model.flag == 'imagebind':
+        if self.model.flag == 'imagebind' and self.audio_repr == 'kaldi_128':
             # Audio should be [clips, 1, mel_bins, time_steps] for ImageBind
             # load_and_transform_audio_data returns [1, clips, 1, mel_bins, time_steps]
             # We need to remove batch dim but keep clips as separate dimension
@@ -125,31 +130,58 @@ class WrappedAudioCapsDataset(Dataset):
             # Add batch dim for consistency -> [1, clips, 1, mel_bins, time_steps]
             x = x.unsqueeze(0)
             gt = gt.unsqueeze(0)
-        x = (0.0001 * torch.randn_like(x)) + x.detach()
+            x = (0.0001 * torch.randn_like(x)) + x.detach()
+        elif self.audio_repr != 'waveform_16k':
+            x = (0.0001 * torch.randn_like(x)) + x.detach()
         if self.embs_file is not None:
             y = self.labels[y_str_id].to(self.device)
+            if self.audio_repr == 'waveform_16k':
+                return x, torch.squeeze(y), gt, y_str_id, y_orig_id
             return torch.squeeze(x), torch.squeeze(y), gt, y_str_id, y_orig_id
         return x, gt, y_str_id, y_orig_id
 
 
 class AudioDataset(Dataset):
-    def __init__(self, audio_dir, split_file, extension='wav', device='cpu', model_flag='imagebind'):
-        self.audio_files = glob.glob(f'{audio_dir}*.{extension}')
+    def __init__(
+        self, audio_dir, split_file, extension='wav', device='cpu',
+        model_flag='imagebind', audio_repr='kaldi_128',
+        sample_rate=16000, audio_duration_s=10.0,
+    ):
+        self.audio_files = sorted(glob.glob(f'{audio_dir}*.{extension}'))
         self.split = pd.read_csv(split_file, index_col='youtube_id')[['caption']]
         self.device = device
         self.model_flag = model_flag
+        self.audio_repr = audio_repr
+        self.sample_rate = int(sample_rate)
+        self.target_samples = int(round(sample_rate * audio_duration_s))
         assert len(self.audio_files) > 0
-    
+
     def __len__(self):
         return len(self.audio_files)
-    
+
+    def get_all_labels(self):
+        """Return caption strings in dataset order without decoding audio files."""
+        return [self.split.loc[self.get_id(path)].iloc[-1].item() for path in self.audio_files]
+
+    def _load_fixed_waveform_16k(self, path):
+        wav, _ = librosa.load(path, sr=self.sample_rate, mono=True, dtype=np.float32)
+        if len(wav) < self.target_samples:
+            wav = np.pad(wav, (0, self.target_samples - len(wav)), mode='constant')
+        elif len(wav) > self.target_samples:
+            wav = wav[:self.target_samples]
+        return torch.from_numpy(wav).to(self.device)
+
     def __getitem__(self, idx):
         path = self.audio_files[idx]
-        if self.model_flag == 'imagebind':
+        if self.audio_repr == 'waveform_16k':
+            X = self._load_fixed_waveform_16k(path)
+        elif self.model_flag == 'imagebind':
             X = data.load_and_transform_audio_data([path], self.device)
         elif self.model_flag == 'audioclip':
             X = librosa.load(path, sr=44100, dtype=np.float32)[0]
             X = torch.tensor(X).to(self.device)
+        else:
+            raise NotImplementedError(f'Unsupported audio model_flag={self.model_flag}')
         y = self.split.loc[self.get_id(path)].iloc[-1].item()
         return X, y
 
@@ -173,7 +205,8 @@ def imagenet_loader(path, model, device='cpu'):
 
 
 def create_dataset(
-    dataset_flag, model=None, mapping=None, device='cpu', embs_input=None, seed=0
+    dataset_flag, model=None, mapping=None, device='cpu', embs_input=None, seed=0,
+    audio_repr='kaldi_128', sample_rate=16000, audio_duration_s=10.0,
 ):
     assert model is not None
     if dataset_flag == 'imagenet':
@@ -186,13 +219,21 @@ def create_dataset(
         audiocaps = AudioDataset(DATA_PATH[dataset_flag] + 'raw/',
                                  DATA_PATH[dataset_flag] + 'splits/retrieval_test.csv',
                                  'wav',
-                                 model_flag=model.flag)
-        return WrappedAudioCapsDataset(audiocaps, model, mapping, device, seed, embs_input)
+                                 model_flag=model.flag,
+                                 audio_repr=audio_repr,
+                                 sample_rate=sample_rate,
+                                 audio_duration_s=audio_duration_s)
+        return WrappedAudioCapsDataset(audiocaps, model, mapping, device, seed, embs_input,
+                                       audio_repr=audio_repr)
     elif dataset_flag == 'audioset':
         audioset = AudioDataset(DATA_PATH[dataset_flag] + 'raw/',
                                 DATA_PATH[dataset_flag] + 'splits/classification_test.csv',
                                 'wav',
-                                model_flag=model.flag)
-        return WrappedAudioCapsDataset(audioset, model, mapping, device, seed, embs_input)
+                                model_flag=model.flag,
+                                audio_repr=audio_repr,
+                                sample_rate=sample_rate,
+                                audio_duration_s=audio_duration_s)
+        return WrappedAudioCapsDataset(audioset, model, mapping, device, seed, embs_input,
+                                       audio_repr=audio_repr)
     else:
         raise NotImplementedError

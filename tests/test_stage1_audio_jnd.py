@@ -1,0 +1,190 @@
+"""Unit tests for Stage 1: Audio JND, GPU Kaldi Mel, Vocoded Square Attack, and TOML configs."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torchaudio
+
+from audio_jnd import (
+    AUDIO_MEAN,
+    AUDIO_STD,
+    ImageBindKaldiMelGPU,
+    PsychoacousticAudioJND,
+    project_audio_to_jnd,
+)
+
+
+def test_psychoacoustic_audio_jnd_shapes_and_silence_capping():
+    sr = 16000
+    t = torch.linspace(0, 2.0, 2 * sr)
+    # First second: 1 kHz loud sine wave; second second: silence
+    wav = torch.zeros(2, 2 * sr)
+    wav[0, :sr] = 0.5 * torch.sin(2 * np.pi * 1000.0 * t[:sr])
+    wav[1] = 0.2 * torch.randn(2 * sr)
+
+    jnd_mod = PsychoacousticAudioJND(sample_rate=sr)
+    mel64, jnd = jnd_mod(wav)
+
+    assert mel64.shape == jnd.shape
+    assert mel64.ndim == 4 and mel64.shape[0] == 2 and mel64.shape[1] == 1 and mel64.shape[2] == 64
+    assert torch.isfinite(mel64).all()
+    assert torch.isfinite(jnd).all()
+    assert (jnd >= 0).all()
+
+    # Silent tail of clip 0 should be tightly capped (<= silence_max_jnd = 0.05)
+    silent_tail = jnd[0, 0, :, -40:]
+    assert float(silent_tail.max()) <= 0.05 + 1e-6
+
+
+def test_project_audio_to_jnd_bounds_and_unbounded_log_mel():
+    clean = torch.full((2, 1, 64, 50), -7.5)
+    jnd = torch.linspace(0.1, 1.0, 64 * 50).reshape(1, 1, 64, 50).repeat(2, 1, 1, 1)
+    candidate = clean + 10.0  # huge positive perturbation
+
+    # gamma=0 -> uniform eps around clean (still negative, NOT clamped to [0, 1])
+    proj_uniform = project_audio_to_jnd(candidate, clean, jnd, eps=0.5, gamma=0.0)
+    assert torch.allclose(proj_uniform, clean + 0.5, atol=1e-6)
+
+    # gamma=1 -> strictly proportional to jnd / jnd_max * eps
+    proj_jnd = project_audio_to_jnd(candidate, clean, jnd, eps=0.5, gamma=1.0)
+    expected = clean + 0.5 * (jnd / jnd.amax(dim=(-3, -2, -1), keepdim=True))
+    assert torch.allclose(proj_jnd, expected, atol=1e-6)
+    assert (proj_jnd < 0).all()  # must preserve negative log-mel domain
+
+
+def test_imagebind_kaldi_mel_gpu_matches_torchaudio_kaldi_fbank():
+    torch.manual_seed(42)
+    sr = 16000
+    wav_clip = 0.3 * torch.randn(1, 2 * sr)
+
+    # Reference: exact ImageBind imagebind.data.waveform2melspec logic
+    w_ref = wav_clip.clone()
+    w_ref -= w_ref.mean()
+    fbank_ref = torchaudio.compliance.kaldi.fbank(
+        w_ref,
+        htk_compat=True,
+        sample_frequency=sr,
+        use_energy=False,
+        window_type="hanning",
+        num_mel_bins=128,
+        dither=0.0,
+        frame_length=25,
+        frame_shift=10,
+    ).transpose(0, 1)  # [128, n_frames]
+    pad = 204 - fbank_ref.shape[1]
+    fbank_ref = torch.nn.functional.pad(fbank_ref, (0, pad), mode="constant", value=0.0).unsqueeze(0)
+
+    gpu_mel = ImageBindKaldiMelGPU(sample_rate=sr)
+    fbank_gpu = gpu_mel.waveform_clip_to_fbank(wav_clip).squeeze(0)
+
+    assert fbank_gpu.shape == fbank_ref.shape == (1, 128, 204)
+    max_diff = float((fbank_gpu - fbank_ref).abs().max())
+    assert max_diff < 1e-3, f"GPU Kaldi fbank drifted from torchaudio reference: max_diff={max_diff}"
+
+    # Verify full 3-clip normalized output shape and normalization stats
+    full_wav = 0.2 * torch.randn(2, 10 * sr)
+    out = gpu_mel(full_wav)
+    assert out.shape == (2, 3, 1, 128, 204)
+    assert torch.isfinite(out).all()
+
+
+def test_load_query_configs_and_modality_flags():
+    import sys
+    import types
+
+    # Avoid importing heavy optional model deps when only testing config & attack helpers
+    dummy_models = types.ModuleType("models")
+    dummy_models.load_model = lambda *a, **kw: None
+    dummy_dataset = types.ModuleType("dataset_utils")
+    dummy_dataset.create_dataset = lambda *a, **kw: None
+    dummy_utils = types.ModuleType("utils")
+    dummy_utils.criterion = torch.nn.functional.cosine_similarity
+    dummy_utils.norm = lambda x: x
+    dummy_utils.unnorm = lambda x: x
+    sys.modules.setdefault("models", dummy_models)
+    sys.modules.setdefault("dataset_utils", dummy_dataset)
+    sys.modules.setdefault("utils", dummy_utils)
+
+    from query_attack import load_query_config
+
+    cfg_aud = load_query_config("audiocaps", "imagebind-audio")
+    assert cfg_aud["modality"] == "audio"
+    assert cfg_aud["audio_repr"] == "waveform_16k"
+    assert cfg_aud["normalize_embeddings"] is False
+    assert cfg_aud["use_jnd"] is True
+    assert 0.0 < cfg_aud["epsilon"] <= 1.0
+    assert cfg_aud["temperature"] == pytest.approx(0.5)
+
+    cfg_img_ib = load_query_config("imagenet", "imagebind")
+    assert cfg_img_ib["modality"] == "vision"
+    assert cfg_img_ib["normalize_embeddings"] is True
+    assert cfg_img_ib["use_jnd"] is True
+    assert cfg_img_ib["temperature"] == pytest.approx(0.5)
+
+    cfg_img_ac = load_query_config("imagenet", "audioclip")
+    assert cfg_img_ac["normalize_embeddings"] is True
+
+
+def test_square_attack_audio_vocoded_end_to_end_with_mocks(tmp_path: Path):
+    from query_attack import dense_to_onehot, square_attack_audio_vocoded
+
+    sr = 16000
+    duration_s = 3.0
+    wav_batch = 0.2 * torch.randn(2, int(sr * duration_s))
+
+    seen_normalize_flags = []
+
+    class DummyImageBind:
+        def forward(self, x, modality, normalize=True):
+            assert modality == "audio"
+            assert x.ndim == 5 and x.shape[1] == 3 and x.shape[3] == 128 and x.shape[4] == 204
+            seen_normalize_flags.append(normalize)
+            # Deterministic embedding sensitive to mel energy
+            feat = x.mean(dim=(1, 2, 4))  # [B, 128]
+            return feat
+
+    class DummyVocoder(torch.nn.Module):
+        def forward(self, mel64):
+            # Map [B, 1, 64, T] -> [B, T * 160] deterministically
+            B, _, _, T = mel64.shape
+            sig = mel64.mean(dim=(1, 2))  # [B, T]
+            return sig.repeat_interleave(160, dim=-1)
+
+    labels = torch.randn(5, 128)
+    y_onehot = dense_to_onehot(np.array([1, 3]), n_cls=5)
+    ckpt_path = tmp_path / "wip.pt"
+    metrics_path = tmp_path / "metrics.npy"
+
+    n_q, mel_clean, mel_best, wav_clean_voc, wav_adv, final_embeds = square_attack_audio_vocoded(
+        DummyImageBind(),
+        wav_batch,
+        y_onehot,
+        eps=0.5,
+        n_iters=6,
+        p_init=0.05,
+        metrics_path=str(metrics_path),
+        targeted=True,
+        loss_type="cross_entropy",
+        audio_jnd=PsychoacousticAudioJND(sample_rate=sr),
+        vocoder=DummyVocoder(),
+        kaldi_mel_gpu=ImageBindKaldiMelGPU(sample_rate=sr),
+        device="cpu",
+        label_embeddings=labels,
+        gamma=0.5,
+        temperature=0.5,
+        use_jnd=True,
+        full_flag=True,
+        normalize_embeddings=False,
+        checkpoint_path=ckpt_path,
+        checkpoint_every=3,
+    )
+
+    assert all(flag is False for flag in seen_normalize_flags)
+    assert mel_best.shape == mel_clean.shape
+    assert wav_adv.shape == wav_clean_voc.shape
+    assert final_embeds.shape == (2, 128)
+    assert ckpt_path.is_file()
+    # Perturbation must stay strictly within eps=0.5
+    assert float((mel_best - mel_clean).abs().max()) <= 0.5 + 1e-5
