@@ -99,6 +99,7 @@ def test_load_query_configs_and_modality_flags():
     dummy_models.load_model = lambda *a, **kw: None
     dummy_dataset = types.ModuleType("dataset_utils")
     dummy_dataset.create_dataset = lambda *a, **kw: None
+    dummy_dataset.get_embeddings = lambda *a, **kw: None
     dummy_utils = types.ModuleType("utils")
     dummy_utils.criterion = torch.nn.functional.cosine_similarity
     dummy_utils.norm = lambda x: x
@@ -188,3 +189,26 @@ def test_square_attack_audio_vocoded_end_to_end_with_mocks(tmp_path: Path):
     assert ckpt_path.is_file()
     # Perturbation must stay strictly within eps=0.5
     assert float((mel_best - mel_clean).abs().max()) <= 0.5 + 1e-5
+
+
+def test_utils_save_wav_batch_and_removed_from_query_attack(tmp_path: Path):
+    import importlib
+    import sys
+    import soundfile as sf
+    import query_attack
+
+    assert not hasattr(query_attack, "_save_wav_batch")
+
+    # Reload real utils (replacing dummy stub inserted by earlier test)
+    sys.modules.pop("utils", None)
+    real_utils = importlib.import_module("utils")
+
+    wavs = torch.randn(2, 1600) * 2.0  # exceeds [-1, 1] to verify peak normalization
+    paths = real_utils.save_wav_batch(wavs, tmp_path / "wavs", prefix="adv", start_idx=5, sample_rate=16000)
+    assert len(paths) == 2
+    assert paths[0].name == "adv_005.wav"
+    assert paths[1].name == "adv_006.wav"
+    data, sr = sf.read(str(paths[0]))
+    assert sr == 16000
+    assert len(data) == 1600
+    assert float(np.max(np.abs(data))) <= 1.0 + 1e-5

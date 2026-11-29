@@ -99,19 +99,6 @@ def p_selection(p_init, it, n_iters):
     return p
 
 
-def _save_wav_batch(wavs: torch.Tensor, wav_dir: Path, prefix: str, start_idx: int, sample_rate: int):
-    """Save a batch of 1D waveforms as 16 kHz mono .wav files."""
-    import soundfile as sf
-
-    wav_dir.mkdir(parents=True, exist_ok=True)
-    wavs_np = wavs.detach().cpu().float().numpy()
-    for offset, wav in enumerate(wavs_np):
-        peak = float(np.max(np.abs(wav)))
-        if peak > 1.0:
-            wav = wav / peak
-        sf.write(str(wav_dir / f'{prefix}_{start_idx + offset:03d}.wav'), wav, sample_rate)
-
-
 def square_attack_linf(
     model,
     x,
@@ -649,10 +636,6 @@ def main():
 
             x_adv_save = mel_adv.detach().cpu().clone()
             x_init_save = mel_clean.detach().cpu().clone()
-            wav_dir = out_path / 'wavs'
-            _save_wav_batch(X, wav_dir, 'orig', i * batch_size, sample_rate)
-            _save_wav_batch(wav_clean_voc, wav_dir, 'clean_voc', i * batch_size, sample_rate)
-            _save_wav_batch(wav_adv, wav_dir, 'adv', i * batch_size, sample_rate)
         else:
             if modality == "vision" and use_jnd:
                 X_unnormed = unnorm(X)

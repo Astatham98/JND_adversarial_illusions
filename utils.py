@@ -132,18 +132,23 @@ def imagebind_melspec_to_waveform(X, sample_rate=16000, num_mel_bins=128, clip_d
     return torch.tensor(np.concatenate(clips))
 
 
-def save_audio(X, path, model_flag, sample_rate=None, reference=None):
-    """Save an (optionally adversarial) audio model input as a .wav file.
+def save_audio(X, path, model_flag='imagebind', sample_rate=None, reference=None, is_waveform=False):
+    """Save an (optionally adversarial) audio model input or raw waveform as a .wav file.
 
-    imagebind: X is a normalized log-mel spectrogram, so it is inverted to 16kHz audio.
-    audioclip: X is already a raw waveform, so it is saved as-is at 44.1kHz.
+    is_waveform=True: X is already a 1D waveform (e.g., from AudioLDM HiFi-GAN), saved directly
+        at ``sample_rate`` (default 16 kHz).
+    is_waveform=False & imagebind: X is a normalized log-mel spectrogram, inverted to 16 kHz audio.
+    is_waveform=False & audioclip: X is already a raw waveform, saved as-is at 44.1 kHz.
 
-    `reference` (imagebind only) is the unperturbed input X, used to locate ImageBind's
+    `reference` (imagebind mel-spec only) is the unperturbed input X, used to locate ImageBind's
     zero-padded mel frames; see `imagebind_melspec_to_waveform`.
     """
-    import torchaudio
+    import soundfile as sf
 
-    if model_flag == 'imagebind':
+    if is_waveform:
+        sample_rate = sample_rate or 16000
+        wav = torch.as_tensor(X).detach().cpu().float().reshape(-1)
+    elif model_flag == 'imagebind':
         sample_rate = sample_rate or 16000
         wav = imagebind_melspec_to_waveform(X, sample_rate=sample_rate, reference=reference)
     elif model_flag in ('audioclip', 'audioclip_partial'):
@@ -157,8 +162,23 @@ def save_audio(X, path, model_flag, sample_rate=None, reference=None):
     if peak > 1.0:  # avoid clipping when writing
         wav = wav / peak
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    torchaudio.save(str(path), wav[None], sample_rate)  # torchaudio expects (channels, time)
+    sf.write(str(path), wav.numpy(), sample_rate)
     return wav, sample_rate
+
+
+def save_wav_batch(wavs, wav_dir, prefix='audio', start_idx=0, sample_rate=16000):
+    """Export a batch of 1D waveforms (e.g., loaded from wav_*.npy) to individual .wav files."""
+    wav_dir = Path(wav_dir)
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    wavs_t = torch.as_tensor(wavs).detach().cpu().float()
+    if wavs_t.ndim == 1:
+        wavs_t = wavs_t.unsqueeze(0)
+    saved_paths = []
+    for offset, wav in enumerate(wavs_t):
+        out_file = wav_dir / f'{prefix}_{start_idx + offset:03d}.wav'
+        save_audio(wav, out_file, sample_rate=sample_rate, is_waveform=True)
+        saved_paths.append(out_file)
+    return saved_paths
 
 
 def threshold(X, eps, modality, device):
