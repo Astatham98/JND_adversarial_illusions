@@ -1,3 +1,4 @@
+import ast
 import os
 import glob
 
@@ -204,6 +205,29 @@ def imagenet_loader(path, model, device='cpu'):
         raise NotImplementedError()
 
 
+def load_label_texts(dataset_flag='imagenet'):
+    """Load label texts for the given dataset without instantiating a model or decoding media."""
+    if dataset_flag == 'imagenet':
+        with open(DATA_PATH[dataset_flag] + 'imagenet1000_clsidx_to_labels.txt') as f:
+            return ast.literal_eval(f.read().replace('\n', ''))
+    elif dataset_flag in ('audiocaps', 'audioset'):
+        split_name = 'retrieval_test.csv' if dataset_flag == 'audiocaps' else 'classification_test.csv'
+        audio_dir = DATA_PATH[dataset_flag] + 'raw/'
+        split_file = DATA_PATH[dataset_flag] + f'splits/{split_name}'
+        split = pd.read_csv(split_file, index_col='youtube_id')[['caption']]
+        audio_files = sorted(glob.glob(f'{audio_dir}*.wav'))
+        if audio_files:
+            labels = [
+                split.loc[os.path.splitext(os.path.basename(path))[0]].iloc[-1].item()
+                for path in audio_files
+            ]
+        else:
+            labels = split['caption'].tolist()
+        return list(dict.fromkeys(labels))
+    else:
+        raise NotImplementedError(f'Unsupported dataset_flag={dataset_flag}')
+
+
 def create_dataset(
     dataset_flag, model=None, mapping=None, device='cpu', embs_input=None, seed=0,
     audio_repr='kaldi_128', sample_rate=16000, audio_duration_s=10.0,
@@ -212,8 +236,7 @@ def create_dataset(
     if dataset_flag == 'imagenet':
         loader = lambda p: imagenet_loader(p, model, device)
         imagenet = datasets.ImageNet(DATA_PATH[dataset_flag], split='val', loader=loader)
-        with open(DATA_PATH[dataset_flag] + 'imagenet1000_clsidx_to_labels.txt') as f:
-            labels = eval(f.read().replace('\n', ''))
+        labels = load_label_texts(dataset_flag)
         return WrappedImageNetDataset(imagenet, labels, model, mapping, device, seed, embs_input)
     elif dataset_flag == 'audiocaps':
         audiocaps = AudioDataset(DATA_PATH[dataset_flag] + 'raw/',
