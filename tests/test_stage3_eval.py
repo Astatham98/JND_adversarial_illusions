@@ -8,6 +8,7 @@ import torch
 
 from audio_perceptual_quality import (
     LN_TO_DB_AMPLITUDE,
+    compute_estoi_batch,
     evaluate_audio_dir,
     mel_lsd_db,
     waveform_snr_db,
@@ -67,6 +68,71 @@ def test_audio_perceptual_quality_lsd_snr_and_dual_reference(tmp_path: Path):
     assert summary["snr_db_vs_orig_mean"] == pytest.approx(20.0, abs=1e-3)
     # vs_clean_voc has smaller delta (0.05 vs 0.10) -> higher SNR (~26.4 dB)
     assert summary["snr_db_vs_clean_voc_mean"] > summary["snr_db_vs_orig_mean"]
+    assert "estoi_vs_orig_mean" in summary and "estoi_vs_clean_voc_mean" in summary
+    assert np.isfinite(summary["estoi_vs_orig_mean"])
+
+
+def test_audio_perceptual_quality_estoi(tmp_path: Path, monkeypatch):
+    # Speech-like amplitude-modulated multi-harmonic 1.5s signal at 16 kHz
+    sr = 16000
+    t = torch.linspace(0.0, 1.5, int(sr * 1.5))
+    env = 0.5 + 0.5 * torch.sin(2.0 * np.pi * 4.0 * t)
+    sig = env * (
+        0.5 * torch.sin(2.0 * np.pi * 300.0 * t)
+        + 0.35 * torch.sin(2.0 * np.pi * 1100.0 * t)
+        + 0.25 * torch.sin(2.0 * np.pi * 2400.0 * t)
+    )
+    ref = torch.stack([sig, sig * 0.8], dim=0)
+
+    gen = torch.Generator().manual_seed(0)
+    noise = torch.randn(ref.shape, generator=gen)
+    small_pert = ref + 0.03 * noise
+    large_pert = ref + 0.5 * noise
+    uncorr = noise
+
+    s_ident = compute_estoi_batch(ref, ref, sample_rate=sr)
+    s_small = compute_estoi_batch(small_pert, ref, sample_rate=sr)
+    s_large = compute_estoi_batch(large_pert, ref, sample_rate=sr)
+    s_uncorr = compute_estoi_batch(uncorr, ref, sample_rate=sr)
+
+    assert torch.allclose(s_ident, torch.ones(2), atol=1e-3)
+    assert (s_small > s_large).all()
+    assert (s_large > s_uncorr).all()
+    assert (s_uncorr < 0.2).all()
+
+    # Dual-reference directory eval with ESTOI enabled
+    mel = torch.zeros(2, 1, 64, 50)
+    np.save(tmp_path / "x_inits.npy", mel.numpy())
+    np.save(tmp_path / "x_advs.npy", (mel + 0.05).numpy())
+    np.save(tmp_path / "wav_origs.npy", ref.numpy())
+    np.save(tmp_path / "wav_clean_voc.npy", small_pert.numpy())
+    np.save(tmp_path / "wav_advs.npy", (small_pert + 0.01 * noise).numpy())
+
+    summary = evaluate_audio_dir(tmp_path, sample_rate=sr, compute_cdpam=False)
+    assert summary["estoi_vs_clean_voc_mean"] > summary["estoi_vs_orig_mean"]
+    assert summary["estoi_vs_clean_voc_mean"] > 0.9
+
+    # Verify pystoi delegation passes (clean_ref, degraded_test, sample_rate, extended=True)
+    import sys
+    import types
+
+    calls = []
+    fake_pystoi = types.ModuleType("pystoi")
+
+    def fake_stoi(x, y, fs, extended=False):
+        calls.append((x.copy(), y.copy(), fs, extended))
+        return 0.88
+
+    fake_pystoi.stoi = fake_stoi
+    monkeypatch.setitem(sys.modules, "pystoi", fake_pystoi)
+
+    delegated = compute_estoi_batch(small_pert[:1], ref[:1], sample_rate=sr)
+    assert delegated.item() == pytest.approx(0.88, abs=1e-6)
+    assert len(calls) == 1
+    assert np.allclose(calls[0][0], ref[0].numpy())
+    assert np.allclose(calls[0][1], small_pert[0].numpy())
+    assert calls[0][2] == sr
+    assert calls[0][3] is True
 
 
 def test_eval_downstream_cosine_and_cached_gemini_judge(tmp_path: Path):
