@@ -1,0 +1,20 @@
+# Modern PyTorch 2.x / CUDA 12.x requirements for Google Colab (A100-40G / L4)
+# Note: torch, torchaudio, torchvision come preinstalled on Colab GPU runtimes.
+diffusers>=0.30.0
+transformers>=4.44.0
+accelerate>=0.33.0
+safetensors>=0.4.3
+open-clip-torch>=2.24.0
+pytorchvideo>=0.1.5
+timm>=0.9.16
+ftfy>=6.1.1
+einops>=0.7.0
+toml>=0.10.2
+librosa>=0.10.2
+soundfile>=0.12.1
+pyiqa>=0.1.12
+cdpam>=0.0.6
+pystoi>=0.4.1
+google-genai>=1.0.0
+pydantic>=2.7.0
+tqdm>=4.66.0
