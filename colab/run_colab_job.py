@@ -44,7 +44,7 @@ def build_remote_bash_cell(
         f"cd {q_repo}",
     ]
     if install_requirements:
-        lines.append("pip install -q -r colab/requirements_colab.txt")
+        lines.append("pip install --progress-bar off -r colab/requirements_colab.txt")
     # Symlink persistent checkpoints, AudioCLIP weights, and datasets from Drive when present
     lines.extend(
         [
@@ -83,8 +83,9 @@ def build_colab_exec_args(
     session: str,
     *,
     cli_bin: str = "colab",
+    timeout: int = 1800,
 ) -> List[str]:
-    return [cli_bin, "exec", "-s", session]
+    return [cli_bin, "exec", "-s", session, "--timeout", str(int(timeout))]
 
 
 def build_colab_stop_args(
@@ -125,6 +126,7 @@ def run_colab_job(
     mount_drive: bool = True,
     reuse_session: bool = False,
     keep_alive: bool = False,
+    timeout: int = 1800,
     dry_run: bool = False,
     runner: Optional[Callable[[List[str], Optional[str]], int]] = None,
 ) -> int:
@@ -140,7 +142,7 @@ def run_colab_job(
 
     new_args = build_colab_new_args(gpu, session_name, cli_bin=cli_bin, high_mem=high_mem)
     mount_args = build_colab_drivemount_args(session_name, cli_bin=cli_bin)
-    exec_args = build_colab_exec_args(session_name, cli_bin=cli_bin)
+    exec_args = build_colab_exec_args(session_name, cli_bin=cli_bin, timeout=timeout)
     stop_args = build_colab_stop_args(session_name, cli_bin=cli_bin)
     bash_cell = build_remote_bash_cell(
         repo_dir=repo_dir,
@@ -206,6 +208,7 @@ def main() -> None:
     parser.add_argument("--no_drivemount", action="store_true", help="Skip `colab drivemount` (e.g. already mounted).")
     parser.add_argument("--reuse_session", action="store_true", help="Reuse an existing `-s` session instead of `colab new`.")
     parser.add_argument("--keep", action="store_true", help="Keep the session alive after completion (do not auto-stop).")
+    parser.add_argument("--timeout", type=int, default=1800, help="Kernel silence timeout in seconds for `colab exec` (default: 1800).")
     parser.add_argument("--cli_bin", default="colab", help="google-colab-cli executable name.")
     parser.add_argument("--dry_run", action="store_true")
     args = parser.parse_args()
@@ -223,6 +226,7 @@ def main() -> None:
         mount_drive=not args.no_drivemount,
         reuse_session=args.reuse_session,
         keep_alive=args.keep,
+        timeout=args.timeout,
         dry_run=args.dry_run,
     )
     raise SystemExit(rc)

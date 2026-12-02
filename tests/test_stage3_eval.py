@@ -206,7 +206,7 @@ def test_colab_cli_runner_always_stops_runtime_even_on_error():
     assert len(invoked) == 4
     assert invoked[0] == (["colab", "new", "-s", "jnd-test", "--gpu", "T4"], None)
     assert invoked[1] == (["colab", "drivemount", "-s", "jnd-test"], None)
-    assert invoked[2][0] == ["colab", "exec", "-s", "jnd-test"]
+    assert invoked[2][0] == ["colab", "exec", "-s", "jnd-test", "--timeout", "1800"]
     assert invoked[2][1].startswith("%%bash\n")
     assert "python query_attack.py audiocaps imagebind-audio" in invoked[2][1]
     assert invoked[3] == (["colab", "stop", "-s", "jnd-test"], None)
