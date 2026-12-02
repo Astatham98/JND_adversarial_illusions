@@ -188,16 +188,29 @@ def test_eval_downstream_cosine_and_cached_gemini_judge(tmp_path: Path):
 def test_colab_cli_runner_always_stops_runtime_even_on_error():
     invoked = []
 
-    def failing_runner(cmd):
-        invoked.append(cmd)
-        if "exec" in cmd:
+    def failing_runner(cmd, stdin_text=None):
+        invoked.append((cmd, stdin_text))
+        if cmd[1] == "exec":
             raise RuntimeError("Simulated GPU OOM / disconnect")
         return 0
 
     with pytest.raises(RuntimeError):
-        run_colab_job("A100", "python query_attack.py audiocaps imagebind-audio", runner=failing_runner)
+        run_colab_job(
+            "T4",
+            "python query_attack.py audiocaps imagebind-audio",
+            session="jnd-test",
+            runner=failing_runner,
+        )
 
-    # Verify stop was guaranteed in finally block!
-    assert len(invoked) == 2
-    assert invoked[0][:4] == ["colab", "exec", "--gpu", "A100"]
-    assert invoked[1] == ["colab", "stop"]
+    # Verify new -> drivemount -> exec (with %%bash stdin) -> stop (in finally)
+    assert len(invoked) == 4
+    assert invoked[0] == (["colab", "new", "-s", "jnd-test", "--gpu", "T4"], None)
+    assert invoked[1] == (["colab", "drivemount", "-s", "jnd-test"], None)
+    assert invoked[2][0] == ["colab", "exec", "-s", "jnd-test"]
+    assert invoked[2][1].startswith("%%bash\n")
+    assert "python query_attack.py audiocaps imagebind-audio" in invoked[2][1]
+    assert invoked[3] == (["colab", "stop", "-s", "jnd-test"], None)
+
+    # Verify missing binary raises a clear FileNotFoundError before running
+    with pytest.raises(FileNotFoundError, match="google-colab-cli"):
+        run_colab_job("T4", "echo hi", cli_bin="definitely_nonexistent_colab_bin_xyz")
