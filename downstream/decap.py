@@ -22,6 +22,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
+from tqdm.auto import tqdm
 
 
 def project_to_memory_bank(query_embs: Tensor, memory_bank: Tensor, tau: float = 0.01) -> Tensor:
@@ -177,6 +178,7 @@ def train_decap(
     lr: float = 3e-4,
     device: str = "cpu",
     seed: int = 0,
+    show_progress: bool = True,
 ) -> Tuple[DeCapDecoder, Dict[str, float]]:
     """Train a lightweight DeCapDecoder strictly on text embeddings and tokenized captions."""
     torch.manual_seed(seed)
@@ -200,18 +202,29 @@ def train_decap(
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     last_loss = 0.0
 
-    for _ in range(epochs):
+    epoch_bar = tqdm(range(1, epochs + 1), desc="Training DeCap", unit="epoch", disable=not show_progress)
+    for epoch in epoch_bar:
         model.train()
         running = 0.0
-        for emb_b, tok_b in loader:
+        batch_bar = tqdm(
+            loader,
+            desc=f"Epoch {epoch}/{epochs}",
+            leave=False,
+            unit="batch",
+            disable=not show_progress,
+        )
+        for emb_b, tok_b in batch_bar:
             emb_b, tok_b = emb_b.to(device), tok_b.to(device)
             optimizer.zero_grad()
             loss = model.compute_loss(emb_b, tok_b)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-            running += float(loss.item()) * emb_b.shape[0]
+            loss_val = float(loss.item())
+            running += loss_val * emb_b.shape[0]
+            batch_bar.set_postfix(loss=f"{loss_val:.4f}")
         last_loss = running / max(1, text_embs.shape[0])
+        epoch_bar.set_postfix(train_loss=f"{last_loss:.4f}")
 
     model.eval()
     return model, {"train_loss": last_loss}
