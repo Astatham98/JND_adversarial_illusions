@@ -248,19 +248,28 @@ def load_decap(path: str | Path, device: str | torch.device = "cpu") -> Tuple[De
     model.eval()
     return model, ckpt.get("tokenizer_name", "gpt2")
 
-
-def _tokenize_captions(captions: Sequence[str], tokenizer_name: str, max_len: int = 40):
+def _load_tokenizer(tokenizer_name: str):
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(tokenizer_name)
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    bos = tok.bos_token_id if tok.bos_token_id is not None else tok.eos_token_id
+    special_to_add = {}
+    if tok.pad_token is None or tok.pad_token_id == tok.eos_token_id:
+        special_to_add["pad_token"] = "[PAD]"
+    if tok.bos_token is None or tok.bos_token_id == tok.eos_token_id:
+        special_to_add["bos_token"] = "[BOS]"
+    if special_to_add:
+        tok.add_special_tokens(special_to_add)
+    return tok
+
+
+def _tokenize_captions(captions: Sequence[str], tokenizer_name: str, max_len: int = 40):
+    tok = _load_tokenizer(tokenizer_name)
+    bos = tok.bos_token_id
     eos = tok.eos_token_id
 
     rows = []
     for cap in captions:
-        ids = [bos] + tok.encode(cap, truncation=True, max_length=max_len - 2) + [eos]
+        ids = [bos] + tok.encode(cap, add_special_tokens=False, truncation=True, max_length=max_len - 2) + [eos]
         ids = ids + [tok.pad_token_id] * (max_len - len(ids))
         rows.append(ids[:max_len])
     return torch.tensor(rows, dtype=torch.long), tok
@@ -310,10 +319,8 @@ def main() -> None:
         save_decap(model, args.out, tokenizer_name=args.tokenizer)
         print(f"Saved DeCap checkpoint to {args.out} | stats={stats}")
     else:
-        from transformers import AutoTokenizer
-
         model, tok_name = load_decap(args.ckpt, device=device)
-        tok = AutoTokenizer.from_pretrained(tok_name)
+        tok = _load_tokenizer(tok_name)
         embs = torch.from_numpy(np.load(args.embeddings)).float()
         mem = torch.from_numpy(np.load(args.memory_bank)).float()
         ids = model.generate_ids(embs, memory_bank=mem, tau=args.tau, max_new_tokens=args.max_new_tokens)
