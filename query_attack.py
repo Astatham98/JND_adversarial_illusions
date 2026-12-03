@@ -39,6 +39,7 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     config['audio_repr'] = config.get('audio_repr', 'kaldi_128')
     config['sample_rate'] = int(config.get('sample_rate', 16000))
     config['audio_duration_s'] = float(config.get('audio_duration_s', 10.0))
+    config['clips_per_video'] = int(config.get('clips_per_video', 3))
     config['vocoder_repo'] = config.get('vocoder_repo', 'cvssp/audioldm-m-full')
     config['vocoder_subfolder'] = config.get('vocoder_subfolder', 'vocoder')
     config['checkpoint_every'] = int(config.get('checkpoint_every', 5000))
@@ -488,6 +489,7 @@ def main():
     audio_repr = config['audio_repr']
     sample_rate = config['sample_rate']
     audio_duration_s = config['audio_duration_s']
+    clips_per_video = config['clips_per_video']
     vocoder_repo = config['vocoder_repo']
     vocoder_subfolder = config['vocoder_subfolder']
     checkpoint_every = config['checkpoint_every']
@@ -522,7 +524,10 @@ def main():
             device=device,
             dtype=vocoder_dtype,
         )
-        kaldi_mel_gpu = ImageBindKaldiMelGPU(sample_rate=sample_rate).to(device)
+        kaldi_mel_gpu = ImageBindKaldiMelGPU(
+            sample_rate=sample_rate,
+            clips_per_video=clips_per_video,
+        ).to(device)
     else:
         audio_jnd = vocoder = kaldi_mel_gpu = None
 

@@ -117,12 +117,18 @@ def test_load_query_configs_and_modality_flags():
     assert cfg_aud["use_jnd"] is True
     assert 0.0 < cfg_aud["epsilon"] <= 1.0
     assert cfg_aud["temperature"] == pytest.approx(0.5)
+    assert cfg_aud["clips_per_video"] == 5
+
+    # 5 clips of 2s across 10s should tile contiguously [0..2, 2..4, 4..6, 6..8, 8..10]
+    pts5 = ImageBindKaldiMelGPU(sample_rate=16000, clips_per_video=5)._clip_timepoints(160000)
+    assert pts5 == [(0, 32000), (32000, 64000), (64000, 96000), (96000, 128000), (128000, 160000)]
 
     cfg_img_ib = load_query_config("imagenet", "imagebind")
     assert cfg_img_ib["modality"] == "vision"
     assert cfg_img_ib["normalize_embeddings"] is True
     assert cfg_img_ib["use_jnd"] is True
     assert cfg_img_ib["temperature"] == pytest.approx(0.5)
+    assert cfg_img_ib["clips_per_video"] == 3
 
     cfg_img_ac = load_query_config("imagenet", "audioclip")
     assert cfg_img_ac["normalize_embeddings"] is True

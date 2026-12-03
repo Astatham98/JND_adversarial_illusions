@@ -7,6 +7,7 @@ modality = 'audio'
 audio_repr = 'waveform_16k'
 sample_rate = 16000
 audio_duration_s = 10.0
+clips_per_video = 5
 vocoder_repo = 'cvssp/audioldm-m-full'
 vocoder_subfolder = 'vocoder'
 normalize_embeddings = false
