@@ -117,3 +117,35 @@ def test_audio_generation_mlp_and_seeing_and_hearing_guidance():
     )
     cos_after = float(F.cosine_similarity(F.normalize(decoder_fn(z_guided), dim=-1), target).item())
     assert cos_after > cos_before
+
+
+def test_extract_and_save_embeddings(tmp_path: Path):
+    import numpy as np
+    from downstream.embeddings import extract_and_save_embeddings
+
+    class DummyEncoder(torch.nn.Module):
+        def forward(self, X, modality, normalize=True):
+            out = X.reshape(X.shape[0], -1)[:, :16]
+            return F.normalize(out, dim=-1) if normalize else out
+
+    np.save(tmp_path / "x_inits.npy", np.random.randn(5, 3, 4, 4).astype(np.float32))
+    np.save(tmp_path / "x_advs.npy", np.random.randn(5, 3, 4, 4).astype(np.float32))
+    np.save(tmp_path / "x_advs_500.npy", np.random.randn(5, 3, 4, 4).astype(np.float32))
+
+    saved = extract_and_save_embeddings(
+        tmp_path,
+        model_flag="imagebind",
+        modality="vision",
+        batch_size=2,
+        device="cpu",
+        model=DummyEncoder(),
+        show_progress=False,
+    )
+    assert set(saved.keys()) == {"x_inits", "x_advs", "x_advs_500"}
+    for stem, path in saved.items():
+        assert path == tmp_path / f"{stem}_embs.npy"
+        arr = np.load(path)
+        assert arr.shape == (5, 16)
+        assert arr.dtype == np.float32
+        assert np.allclose(np.linalg.norm(arr, axis=-1), 1.0, atol=1e-5)
+

@@ -10,6 +10,7 @@ import numpy as np
 from DiffJPEG.compression import compress_jpeg
 from DiffJPEG.decompression import decompress_jpeg
 from DiffJPEG.jpeg_utils import diff_round, quality_to_factor
+from downstream.embeddings import extract_and_save_embeddings
 
 
 criterion = torch.nn.functional.cosine_similarity
