@@ -133,12 +133,79 @@ def imagebind_melspec_to_waveform(X, sample_rate=16000, num_mel_bins=128, clip_d
     return torch.tensor(np.concatenate(clips))
 
 
+def audioldm_melspec_to_waveform(
+    X,
+    sample_rate=16000,
+    n_fft=1024,
+    hop_length=160,
+    win_length=1024,
+    f_min=0.0,
+    f_max=8000.0,
+    n_iter=64,
+    use_vocoder=False,
+    vocoder=None,
+    device='cpu',
+):
+    """Invert an AudioLDM 64-bin Slaney natural-log magnitude mel spectrogram to a 16 kHz waveform.
+
+    Matches `PsychoacousticAudioJND.extract_mel64` in `audio_jnd.py`:
+    unnormalized `log(mel_mag)` with Slaney mel filterbank (`htk=False, norm='slaney'`),
+    linear magnitude (`power=1.0`), `n_fft=1024`, `win_length=1024`, `hop_length=160`,
+    and no pre-emphasis.
+
+    Args:
+        X: Log-mel spectrogram of shape `(64, T)`, `(1, 64, T)`, or `(1, 1, 64, T)`
+           (or batched `(B, 1, 64, T)` when `use_vocoder=True`).
+        use_vocoder: If True, decode with AudioLDM's HiFi-GAN (`AudioLDMVocoder`) for
+           high-fidelity playback instead of Griffin-Lim.
+        vocoder: Optional pre-instantiated `AudioLDMVocoder` to avoid reloading weights.
+    """
+    X_t = torch.as_tensor(X).detach().cpu().float()
+
+    if use_vocoder:
+        from audio_jnd import AudioLDMVocoder
+
+        if X_t.ndim == 2:
+            X_t = X_t.unsqueeze(0).unsqueeze(0)
+        elif X_t.ndim == 3:
+            X_t = X_t.unsqueeze(1) if X_t.shape[1] == 64 else X_t.unsqueeze(0)
+        if vocoder is None:
+            dtype = torch.float16 if 'cuda' in str(device) else torch.float32
+            vocoder = AudioLDMVocoder(device=device, dtype=dtype)
+        wav = vocoder(X_t.to(device)).detach().cpu().float()
+        return wav.squeeze(0) if wav.shape[0] == 1 else wav
+
+    mel_log = X_t.squeeze().numpy()
+    if mel_log.ndim != 2:
+        raise ValueError(f'Expected 2D [64, T] spectrogram after squeeze, got shape {tuple(mel_log.shape)}')
+
+    mel_mag = np.exp(mel_log)  # undo natural log (linear magnitude, power=1.0)
+    wav = librosa.feature.inverse.mel_to_audio(
+        mel_mag,
+        sr=sample_rate,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_length,
+        window='hann',
+        center=True,
+        power=1.0,
+        n_iter=n_iter,
+        fmin=f_min,
+        fmax=f_max if f_max is not None else sample_rate / 2,
+        htk=False,
+        norm='slaney',
+    )
+    return torch.tensor(wav, dtype=torch.float32)
+
+
 def save_audio(X, path, model_flag='imagebind', sample_rate=None, reference=None, is_waveform=False):
     """Save an (optionally adversarial) audio model input or raw waveform as a .wav file.
 
     is_waveform=True: X is already a 1D waveform (e.g., from AudioLDM HiFi-GAN), saved directly
         at ``sample_rate`` (default 16 kHz).
     is_waveform=False & imagebind: X is a normalized log-mel spectrogram, inverted to 16 kHz audio.
+    is_waveform=False & audioldm: X is an unnormalized 64-bin Slaney log-mel spectrogram, inverted
+        to 16 kHz audio via `audioldm_melspec_to_waveform`.
     is_waveform=False & audioclip: X is already a raw waveform, saved as-is at 44.1 kHz.
 
     `reference` (imagebind mel-spec only) is the unperturbed input X, used to locate ImageBind's
@@ -152,6 +219,9 @@ def save_audio(X, path, model_flag='imagebind', sample_rate=None, reference=None
     elif model_flag == 'imagebind':
         sample_rate = sample_rate or 16000
         wav = imagebind_melspec_to_waveform(X, sample_rate=sample_rate, reference=reference)
+    elif model_flag == 'audioldm':
+        sample_rate = sample_rate or 16000
+        wav = audioldm_melspec_to_waveform(X, sample_rate=sample_rate)
     elif model_flag in ('audioclip', 'audioclip_partial'):
         sample_rate = sample_rate or 44100
         wav = X.detach().cpu().float().reshape(-1)
