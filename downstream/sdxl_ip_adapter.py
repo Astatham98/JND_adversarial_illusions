@@ -3,7 +3,7 @@
 Consumes 1024-d pooled embeddings directly from:
 - ImageBind (vision or audio): native laion/CLIP-ViT-H-14 space, zero-shot compatible with
   ``h94/IP-Adapter`` (``sdxl_models/ip-adapter_sdxl_vit-h.safetensors``).
-- AudioCLIP (vision): projected into ViT-H/14 space via a frozen ``EmbeddingMLPProjector``.
+- AudioCLIP (vision or audio): projected into ViT-H/14 space via a frozen ``EmbeddingMLPProjector``.
 """
 
 from __future__ import annotations

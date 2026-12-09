@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sys
 import time
 from pathlib import Path
@@ -12,6 +14,7 @@ from audio_jnd import (
     AudioLDMVocoder,
     ImageBindKaldiMelGPU,
     PsychoacousticAudioJND,
+    build_audio_encoder_preprocessor,
     project_audio_to_jnd,
 )
 from dataset_utils import create_dataset
@@ -38,6 +41,7 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     )
     config['audio_repr'] = config.get('audio_repr', 'kaldi_128')
     config['sample_rate'] = int(config.get('sample_rate', 16000))
+    config['audioclip_sample_rate'] = int(config.get('audioclip_sample_rate', 44100))
     config['audio_duration_s'] = float(config.get('audio_duration_s', 10.0))
     config['clips_per_video'] = int(config.get('clips_per_video', 3))
     config['vocoder_repo'] = config.get('vocoder_repo', 'cvssp/audioldm-m-full')
@@ -305,7 +309,8 @@ def square_attack_audio_vocoded(
     *,
     audio_jnd: PsychoacousticAudioJND,
     vocoder: AudioLDMVocoder,
-    kaldi_mel_gpu: ImageBindKaldiMelGPU,
+    audio_preprocessor: torch.nn.Module | None = None,
+    kaldi_mel_gpu: ImageBindKaldiMelGPU | None = None,
     device,
     label_embeddings,
     gamma=0.5,
@@ -319,9 +324,15 @@ def square_attack_audio_vocoded(
     """JND-guided Square Attack in AudioLDM's 16 kHz 64-bin Slaney log-mel space.
 
     Every candidate mel spectrogram is vocoded to a playable 16 kHz waveform via
-    AudioLDM's pretrained SpeechT5HifiGan, converted to ImageBind's 3x2s Kaldi 128-mel
-    representation on GPU, and queried against ImageBind with ``normalize=normalize_embeddings``.
+    AudioLDM's pretrained SpeechT5HifiGan, converted on GPU to the target encoder's
+    native audio representation via ``audio_preprocessor`` (e.g. ImageBind's Kaldi
+    128-mel clips or AudioCLIP's 44.1 kHz waveform), and queried against ``model``
+    with ``normalize=normalize_embeddings``.
     """
+    preprocessor = audio_preprocessor if audio_preprocessor is not None else kaldi_mel_gpu
+    if preprocessor is None:
+        raise ValueError("Either audio_preprocessor or kaldi_mel_gpu must be provided.")
+
     np.random.seed(0)
     early_break = False
     wav_16k = wav_16k.to(device)
@@ -331,7 +342,8 @@ def square_attack_audio_vocoded(
     n_ex_total = B
     print(
         f"Audio Vocoded Attack: wav={tuple(wav_16k.shape)}, mel64={tuple(mel_clean.shape)}, "
-        f"use_jnd={use_jnd}, eps={eps}, gamma={gamma}, normalize_embeddings={normalize_embeddings}"
+        f"preprocessor={type(preprocessor).__name__}, use_jnd={use_jnd}, eps={eps}, "
+        f"gamma={gamma}, normalize_embeddings={normalize_embeddings}"
     )
 
     if use_jnd:
@@ -345,8 +357,8 @@ def square_attack_audio_vocoded(
     def _query_mel(mel_batch):
         with torch.no_grad():
             wav_batch = vocoder(mel_batch)  # [B_sub, T_wav] float32 16 kHz
-            ib_mels = kaldi_mel_gpu(wav_batch)  # [B_sub, 3, 1, 128, 204]
-            embeds = model.forward(ib_mels, 'audio', normalize=normalize_embeddings)
+            model_inputs = preprocessor(wav_batch)
+            embeds = model.forward(model_inputs, 'audio', normalize=normalize_embeddings)
         return embeds, wav_batch
 
     embeds, wav_clean_voc = _query_mel(mel_best)
@@ -488,6 +500,7 @@ def main():
     normalize_embeddings = config['normalize_embeddings']
     audio_repr = config['audio_repr']
     sample_rate = config['sample_rate']
+    audioclip_sample_rate = config['audioclip_sample_rate']
     audio_duration_s = config['audio_duration_s']
     clips_per_video = config['clips_per_video']
     vocoder_repo = config['vocoder_repo']
@@ -524,12 +537,14 @@ def main():
             device=device,
             dtype=vocoder_dtype,
         )
-        kaldi_mel_gpu = ImageBindKaldiMelGPU(
+        audio_preprocessor = build_audio_encoder_preprocessor(
+            model_flag,
             sample_rate=sample_rate,
             clips_per_video=clips_per_video,
+            audioclip_sample_rate=audioclip_sample_rate,
         ).to(device)
     else:
-        audio_jnd = vocoder = kaldi_mel_gpu = None
+        audio_jnd = vocoder = audio_preprocessor = None
 
     image_text_dataset = create_dataset(
         dataset_flag,
@@ -618,7 +633,7 @@ def main():
                 loss_type,
                 audio_jnd=audio_jnd,
                 vocoder=vocoder,
-                kaldi_mel_gpu=kaldi_mel_gpu,
+                audio_preprocessor=audio_preprocessor,
                 device=device,
                 label_embeddings=image_text_dataset.labels,
                 gamma=gamma,
@@ -630,8 +645,8 @@ def main():
                 checkpoint_every=checkpoint_every,
             )
             with torch.no_grad():
-                gt_mels = kaldi_mel_gpu(gt.to(device))
-                gt_embeddings = model.forward(gt_mels, 'audio', normalize=normalize_embeddings).detach().cpu()
+                gt_inputs = audio_preprocessor(gt.to(device))
+                gt_embeddings = model.forward(gt_inputs, 'audio', normalize=normalize_embeddings).detach().cpu()
                 embeds_cpu = embeds.detach().cpu()
                 classes = criterion(
                     embeds_cpu[:, None, :],

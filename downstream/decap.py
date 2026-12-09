@@ -5,7 +5,7 @@ Implements the DeCap (ICLR 2023) text-only training + support-memory projection 
    text tower (COCO captions for vision; AudioCaps captions for audio).
 2. Train a lightweight causal Transformer decoder (prefix token projected from 1024-d
    text embedding) to reconstruct captions strictly from text embeddings (no paired media).
-3. At cross-modal inference time (ImageBind image/audio or AudioCLIP image), project the
+3. At cross-modal inference time (ImageBind image/audio or AudioCLIP image/audio), project the
    query embedding onto the convex hull of M via temperature-scaled softmax attention before
    autoregressive decoding.
 """
