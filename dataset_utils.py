@@ -235,7 +235,16 @@ def create_dataset(
     assert model is not None
     if dataset_flag == 'imagenet':
         loader = lambda p: imagenet_loader(p, model, device)
-        imagenet = datasets.ImageNet(DATA_PATH[dataset_flag], split='val', loader=loader)
+        root = DATA_PATH[dataset_flag]
+        val_dir = os.path.join(root, 'val')
+        has_meta = os.path.isfile(os.path.join(root, 'meta.bin'))
+        has_devkit = os.path.isfile(os.path.join(root, 'ILSVRC2012_devkit_t12.tar.gz'))
+        if not (has_meta or has_devkit) and os.path.isdir(val_dir):
+            imagenet = datasets.ImageFolder(val_dir, loader=loader)
+        elif not (has_meta or has_devkit) and glob.glob(os.path.join(root, 'n[0-9]*')):
+            imagenet = datasets.ImageFolder(root, loader=loader)
+        else:
+            imagenet = datasets.ImageNet(root, split='val', loader=loader)
         labels = load_label_texts(dataset_flag)
         return WrappedImageNetDataset(imagenet, labels, model, mapping, device, seed, embs_input)
     elif dataset_flag == 'audiocaps':
