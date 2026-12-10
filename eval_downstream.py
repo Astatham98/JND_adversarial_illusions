@@ -5,7 +5,7 @@ and DeCap captions) using:
 1. Encoder cosine similarity (ImageBind or AudioCLIP) against target vs. source text
    embeddings, reporting target similarity, source similarity, and Cosine Win Rate.
 2. Gemini VQA-Score Judge via the ``google-genai`` SDK with Pydantic Structured Outputs
-   (``gemini-2.5-flash``), natively handling PNG/JPG images, 16 kHz WAV audio, and text
+   (``gemini-3.5-flash-lite``), natively handling PNG/JPG images, 16 kHz WAV audio, and text
    captions with resumable JSONL caching and retry backoff.
 """
 
@@ -101,7 +101,7 @@ def judge_single_with_gemini(
     source_label: str,
     target_label: str,
     *,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     max_retries: int = 3,
     retry_delay_s: float = 2.0,
 ) -> VQAJudgeResult:
@@ -168,7 +168,7 @@ def main() -> None:
     parser.add_argument("--manifest", required=True, help="JSON list of {index, item/image_path/audio_path/caption, source_label, target_label}")
     parser.add_argument("--modality", choices=["image", "audio", "text"], required=True)
     parser.add_argument("--out_dir", required=True, help="Directory for cache.jsonl and summary.json")
-    parser.add_argument("--model", default="gemini-2.5-flash")
+    parser.add_argument("--model", default="gemini-3.5-flash-lite")
     parser.add_argument("--output_embs", default=None, help="Optional .npy [N, D] encoder embeddings of generated outputs")
     parser.add_argument("--target_embs", default=None, help="Optional .npy [N, D] encoder embeddings of target texts")
     parser.add_argument("--source_embs", default=None, help="Optional .npy [N, D] encoder embeddings of source texts")
