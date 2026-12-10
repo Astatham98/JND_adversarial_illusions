@@ -201,12 +201,12 @@ def main() -> None:
         item_key = {"image": "image_path", "audio": "audio_path", "text": "caption"}[args.modality]
         records = [
             {
-                "index": r["index"],
+                "index": r.get("index", i),
                 "item": r.get("item", r[item_key]),
                 "source_label": r["source_label"],
                 "target_label": r["target_label"],
             }
-            for r in raw_records
+            for i, r in enumerate(raw_records)
         ]
         results = run_cached_judge_loop(
             records,
