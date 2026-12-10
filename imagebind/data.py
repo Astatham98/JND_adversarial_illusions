@@ -7,16 +7,40 @@
 
 import logging
 import math
+import sys
 
 import torch
 import torch.nn as nn
 import torchaudio
 from PIL import Image
+from torchvision import transforms
+import torchvision.transforms.functional as _tv_F
+
+# Compatibility shim for pytorchvideo==0.1.5 on torchvision >= 0.17
+if "torchvision.transforms.functional_tensor" not in sys.modules:
+    try:
+        import torchvision.transforms.functional_tensor  # noqa: F401
+    except ModuleNotFoundError:
+        sys.modules["torchvision.transforms.functional_tensor"] = _tv_F
+
 from pytorchvideo import transforms as pv_transforms
 from pytorchvideo.data.clip_sampling import ConstantClipsPerVideoSampler
 from pytorchvideo.data.encoded_video import EncodedVideo
-from torchvision import transforms
-from torchvision.transforms._transforms_video import NormalizeVideo
+try:
+    from torchvision.transforms._transforms_video import NormalizeVideo
+except ModuleNotFoundError:
+    class NormalizeVideo:
+        def __init__(self, mean, std, inplace=False):
+            self.mean = torch.as_tensor(mean, dtype=torch.float32).view(-1, 1, 1, 1)
+            self.std = torch.as_tensor(std, dtype=torch.float32).view(-1, 1, 1, 1)
+            self.inplace = inplace
+
+        def __call__(self, clip):
+            if not self.inplace:
+                clip = clip.clone()
+            mean = self.mean.to(device=clip.device, dtype=clip.dtype)
+            std = self.std.to(device=clip.device, dtype=clip.dtype)
+            return clip.sub_(mean).div_(std)
 
 from imagebind.models.multimodal_preprocessors import SimpleTokenizer
 
