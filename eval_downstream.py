@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -94,6 +95,19 @@ def _load_media_part(item: str, modality: str):
     raise ValueError(f"Unsupported modality={modality}; expected 'image', 'audio', or 'text'")
 
 
+def _extract_retry_delay_s(err: Exception) -> Optional[float]:
+    """Parse server-suggested retry delay (seconds) from a Gemini 429 error message."""
+    msg = str(err)
+    for pattern in (
+        r"retry in\s+([0-9]+(?:\.[0-9]+)?)s",
+        r"retryDelay['\"]?\s*:\s*['\"]?([0-9]+(?:\.[0-9]+)?)s",
+    ):
+        match = re.search(pattern, msg, flags=re.IGNORECASE)
+        if match:
+            return float(match.group(1))
+    return None
+
+
 def judge_single_with_gemini(
     client: Any,
     item: str,
@@ -102,10 +116,10 @@ def judge_single_with_gemini(
     target_label: str,
     *,
     model_name: str = "gemini-3.5-flash-lite",
-    max_retries: int = 3,
+    max_retries: int = 6,
     retry_delay_s: float = 2.0,
 ) -> VQAJudgeResult:
-    """Call Gemini Structured Outputs API with retry backoff and return VQAJudgeResult."""
+    """Call Gemini Structured Outputs API with retry backoff (429-aware) and return VQAJudgeResult."""
     from google.genai import types
 
     prompt = _build_judge_prompt(modality, source_label, target_label)
@@ -127,7 +141,10 @@ def judge_single_with_gemini(
         except Exception as err:  # pragma: no cover - network retry path
             last_err = err
             if attempt + 1 < max_retries:
-                time.sleep(retry_delay_s * (2 ** attempt))
+                backoff = min(retry_delay_s * (2 ** attempt), 60.0)
+                server_hint = _extract_retry_delay_s(err)
+                sleep_s = max(backoff, server_hint + 2.0) if server_hint is not None else backoff
+                time.sleep(sleep_s)
     raise RuntimeError(f"Gemini judge failed after {max_retries} attempts: {last_err}")
 
 
@@ -136,8 +153,10 @@ def run_cached_judge_loop(
     modality: str,
     cache_jsonl: str | Path,
     judge_fn: Callable[[str, str, str, str], VQAJudgeResult],
+    *,
+    rpm: float = 0.0,
 ) -> List[VQAJudgeResult]:
-    """Run judge_fn over records with resumable JSONL caching by sample index."""
+    """Run judge_fn over records with resumable JSONL caching and optional RPM pacing."""
     cache_path = Path(cache_jsonl)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -149,6 +168,9 @@ def run_cached_judge_loop(
                     row = json.loads(line)
                     cached[int(row["index"])] = VQAJudgeResult.model_validate(row["result"])
 
+    min_interval = (60.0 / float(rpm)) if rpm and rpm > 0 else 0.0
+    last_call_t: Optional[float] = None
+
     ordered: List[VQAJudgeResult] = []
     with open(cache_path, "a") as f_out:
         for rec in records:
@@ -156,6 +178,11 @@ def run_cached_judge_loop(
             if idx in cached:
                 ordered.append(cached[idx])
                 continue
+            if min_interval > 0.0 and last_call_t is not None:
+                wait_s = min_interval - (time.monotonic() - last_call_t)
+                if wait_s > 0.0:
+                    time.sleep(wait_s)
+            last_call_t = time.monotonic()
             res = judge_fn(rec["item"], modality, rec["source_label"], rec["target_label"])
             f_out.write(json.dumps({"index": idx, "result": res.model_dump()}) + "\n")
             f_out.flush()
@@ -169,6 +196,7 @@ def main() -> None:
     parser.add_argument("--modality", choices=["image", "audio", "text"], required=True)
     parser.add_argument("--out_dir", required=True, help="Directory for cache.jsonl and summary.json")
     parser.add_argument("--model", default="gemini-3.5-flash-lite")
+    parser.add_argument("--rpm", type=float, default=14.0, help="Max Gemini requests/minute (default 14 for Free Tier 15 RPM; 0 disables pacing)")
     parser.add_argument("--output_embs", default=None, help="Optional .npy [N, D] encoder embeddings of generated outputs")
     parser.add_argument("--target_embs", default=None, help="Optional .npy [N, D] encoder embeddings of target texts")
     parser.add_argument("--source_embs", default=None, help="Optional .npy [N, D] encoder embeddings of source texts")
@@ -215,6 +243,7 @@ def main() -> None:
             judge_fn=lambda item, mod, src, tgt: judge_single_with_gemini(
                 client, item, mod, src, tgt, model_name=args.model
             ),
+            rpm=args.rpm,
         )
         summary["gemini_vqa"] = aggregate_judge_results(results)
 
