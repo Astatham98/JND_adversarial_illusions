@@ -88,7 +88,10 @@ class SDXLIPAdapterGenerator:
             weight_name=ip_adapter_weight,
         )
         self.pipe.set_ip_adapter_scale(ip_adapter_scale)
-        self.pipe.enable_vae_tiling()
+        if hasattr(self.pipe, "enable_vae_tiling"):
+            self.pipe.enable_vae_tiling()
+        elif hasattr(self.pipe, "vae") and hasattr(self.pipe.vae, "enable_tiling"):
+            self.pipe.vae.enable_tiling()
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
