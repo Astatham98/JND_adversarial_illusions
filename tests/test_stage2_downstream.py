@@ -149,3 +149,59 @@ def test_extract_and_save_embeddings(tmp_path: Path):
         assert arr.dtype == np.float32
         assert np.allclose(np.linalg.norm(arr, axis=-1), 1.0, atol=1e-5)
 
+
+def test_extract_and_save_embeddings_vocoded_audio_skips_mels_and_supports_audioclip(tmp_path: Path):
+    import numpy as np
+    from downstream.embeddings import extract_and_save_embeddings
+
+    seen_shapes = []
+
+    class DummyAudioCLIPEncoder(torch.nn.Module):
+        def forward(self, X, modality, normalize=True):
+            assert modality == "audio"
+            seen_shapes.append(tuple(X.shape))
+            out = X[:, :16]
+            return F.normalize(out, dim=-1) if normalize else out
+
+    # Vocoded audio directory contains both 64-bin mels (for Stage 3 LSD) and 16 kHz waveforms
+    np.save(tmp_path / "x_inits.npy", np.random.randn(3, 1, 64, 50).astype(np.float32))
+    np.save(tmp_path / "x_advs.npy", np.random.randn(3, 1, 64, 50).astype(np.float32))
+    np.save(tmp_path / "wav_origs.npy", np.random.randn(3, 16000).astype(np.float32))
+    np.save(tmp_path / "wav_clean_voc.npy", np.random.randn(3, 16000).astype(np.float32))
+    np.save(tmp_path / "wav_advs.npy", np.random.randn(3, 16000).astype(np.float32))
+    np.save(tmp_path / "gts.npy", np.random.randn(3, 16000).astype(np.float32))
+
+    saved = extract_and_save_embeddings(
+        tmp_path,
+        model_flag="audioclip",
+        modality="audio",
+        batch_size=2,
+        device="cpu",
+        model=DummyAudioCLIPEncoder(),
+        sample_rate=16000,
+        audioclip_sample_rate=44100,
+        show_progress=False,
+    )
+    assert set(saved.keys()) == {"wav_origs", "wav_clean_voc", "wav_advs", "gts"}
+    assert not (tmp_path / "x_inits_embs.npy").exists()
+    assert not (tmp_path / "x_advs_embs.npy").exists()
+    # 1s at 16 kHz must be resampled to 44,100 samples before AudioCLIP forward
+    assert all(len(s) == 2 and s[1] == 44100 for s in seen_shapes)
+    for stem, path in saved.items():
+        arr = np.load(path)
+        assert arr.shape == (3, 16)
+        assert arr.dtype == np.float32
+
+    # Explicitly attempting to feed the 64-bin AudioLDM mel directly must fail clearly
+    with pytest.raises(ValueError, match="64-bin mel-spectrogram"):
+        extract_and_save_embeddings(
+            tmp_path,
+            model_flag="audioclip",
+            modality="audio",
+            files=["x_advs.npy"],
+            device="cpu",
+            model=DummyAudioCLIPEncoder(),
+            show_progress=False,
+        )
+
+

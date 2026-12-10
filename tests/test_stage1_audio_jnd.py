@@ -10,8 +10,10 @@ import torchaudio
 from audio_jnd import (
     AUDIO_MEAN,
     AUDIO_STD,
+    AudioCLIPWaveformPreprocessorGPU,
     ImageBindKaldiMelGPU,
     PsychoacousticAudioJND,
+    build_audio_encoder_preprocessor,
     project_audio_to_jnd,
 )
 
@@ -133,6 +135,49 @@ def test_load_query_configs_and_modality_flags():
     cfg_img_ac = load_query_config("imagenet", "audioclip")
     assert cfg_img_ac["normalize_embeddings"] is True
 
+    cfg_aud_ac = load_query_config("audiocaps", "audioclip-audio")
+    assert cfg_aud_ac["model_flag"] == "audioclip"
+    assert cfg_aud_ac["dataset_flag"] == "audiocaps"
+    assert cfg_aud_ac["modality"] == "audio"
+    assert cfg_aud_ac["audio_repr"] == "waveform_16k"
+    assert cfg_aud_ac["sample_rate"] == 16000
+    assert cfg_aud_ac["audioclip_sample_rate"] == 44100
+    assert cfg_aud_ac["normalize_embeddings"] is False
+    assert cfg_aud_ac["use_jnd"] is True
+    assert cfg_aud_ac["epsilon"] == pytest.approx(0.5)
+
+
+def test_audioclip_waveform_preprocessor_and_factory():
+    sr_in, sr_out = 16000, 44100
+    t = torch.linspace(0.0, 1.0, sr_in + 1)[:-1]
+    tone_1k = 0.5 * torch.sin(2.0 * np.pi * 1000.0 * t)
+    wav_batch = torch.stack([tone_1k, 0.2 * torch.randn(sr_in)], dim=0)
+
+    preproc = AudioCLIPWaveformPreprocessorGPU(orig_sample_rate=sr_in, target_sample_rate=sr_out)
+    out = preproc(wav_batch)
+    assert out.shape == (2, sr_out)
+    assert out.dtype == torch.float32
+    assert torch.isfinite(out).all()
+
+    # 1 kHz tone at 16 kHz must stay centered at 1 kHz after 44.1 kHz resampling
+    freqs = np.fft.rfftfreq(sr_out, d=1.0 / sr_out)
+    peak_hz = float(freqs[np.argmax(np.abs(np.fft.rfft(out[0].numpy())))])
+    assert abs(peak_hz - 1000.0) <= 2.0
+
+    # 1D input and identity sample rate pass-through
+    out_1d = preproc(tone_1k)
+    assert out_1d.shape == (1, sr_out)
+    ident = AudioCLIPWaveformPreprocessorGPU(orig_sample_rate=sr_out, target_sample_rate=sr_out)
+    assert ident.resampler is None
+    assert torch.allclose(ident(out), out)
+
+    # Factory routing
+    assert isinstance(build_audio_encoder_preprocessor("imagebind", clips_per_video=5), ImageBindKaldiMelGPU)
+    assert isinstance(build_audio_encoder_preprocessor("audioclip"), AudioCLIPWaveformPreprocessorGPU)
+    assert isinstance(build_audio_encoder_preprocessor("audioclip_partial"), AudioCLIPWaveformPreprocessorGPU)
+    with pytest.raises(NotImplementedError):
+        build_audio_encoder_preprocessor("openclip")
+
 
 def test_square_attack_audio_vocoded_end_to_end_with_mocks(tmp_path: Path):
     from query_attack import dense_to_onehot, square_attack_audio_vocoded
@@ -195,6 +240,79 @@ def test_square_attack_audio_vocoded_end_to_end_with_mocks(tmp_path: Path):
     assert ckpt_path.is_file()
     # Perturbation must stay strictly within eps=0.5
     assert float((mel_best - mel_clean).abs().max()) <= 0.5 + 1e-5
+
+
+def test_square_attack_audio_vocoded_audioclip_end_to_end_with_mocks(tmp_path: Path):
+    from query_attack import dense_to_onehot, square_attack_audio_vocoded
+
+    sr = 16000
+    duration_s = 2.0
+    wav_batch = 0.2 * torch.randn(2, int(sr * duration_s))
+
+    seen_shapes = []
+
+    class DummyAudioCLIP:
+        def forward(self, x, modality, normalize=True):
+            assert modality == "audio"
+            assert x.ndim == 2
+            seen_shapes.append(tuple(x.shape))
+            # Deterministic [B, 64] feature sensitive to waveform energy across windows
+            return x[:, : 64 * 100].reshape(x.shape[0], 64, 100).mean(dim=-1)
+
+    class DummyVocoder(torch.nn.Module):
+        def forward(self, mel64):
+            sig = mel64.mean(dim=(1, 2))  # [B, T]
+            return sig.repeat_interleave(160, dim=-1)
+
+    labels = torch.randn(5, 64)
+    y_onehot = dense_to_onehot(np.array([0, 4]), n_cls=5)
+    preproc = build_audio_encoder_preprocessor("audioclip", sample_rate=sr, audioclip_sample_rate=44100)
+
+    n_q, mel_clean, mel_best, wav_clean_voc, wav_adv, final_embeds = square_attack_audio_vocoded(
+        DummyAudioCLIP(),
+        wav_batch,
+        y_onehot,
+        eps=0.5,
+        n_iters=5,
+        p_init=0.05,
+        metrics_path=str(tmp_path / "metrics_ac.npy"),
+        targeted=True,
+        loss_type="cross_entropy",
+        audio_jnd=PsychoacousticAudioJND(sample_rate=sr),
+        vocoder=DummyVocoder(),
+        audio_preprocessor=preproc,
+        device="cpu",
+        label_embeddings=labels,
+        gamma=0.5,
+        temperature=0.5,
+        use_jnd=True,
+        full_flag=True,
+        normalize_embeddings=False,
+    )
+
+    expected_44k = int(round(wav_clean_voc.shape[-1] * 44100 / 16000))
+    assert seen_shapes and all(abs(s[1] - expected_44k) <= 2 for s in seen_shapes)
+    assert mel_best.shape == mel_clean.shape
+    assert wav_adv.shape == wav_clean_voc.shape
+    assert final_embeds.shape == (2, 64)
+    assert float((mel_best - mel_clean).abs().max()) <= 0.5 + 1e-5
+
+    with pytest.raises(ValueError, match="audio_preprocessor"):
+        square_attack_audio_vocoded(
+            DummyAudioCLIP(),
+            wav_batch,
+            y_onehot,
+            eps=0.5,
+            n_iters=2,
+            p_init=0.05,
+            metrics_path=str(tmp_path / "metrics_err.npy"),
+            targeted=True,
+            loss_type="cross_entropy",
+            audio_jnd=PsychoacousticAudioJND(sample_rate=sr),
+            vocoder=DummyVocoder(),
+            device="cpu",
+            label_embeddings=labels,
+        )
 
 
 def test_utils_save_wav_batch_and_removed_from_query_attack(tmp_path: Path):

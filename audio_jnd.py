@@ -1,4 +1,4 @@
-"""Psychoacoustic Audio JND, AudioLDM 64-Mel Extraction, Vocoder Wrapper, and GPU Kaldi Mel.
+"""Psychoacoustic Audio JND, AudioLDM 64-Mel Extraction, Vocoder Wrapper, and GPU Audio Preprocessors.
 
 Provides the audio-domain components for Stage 1 of JND-guided adversarial illusions:
 1. ``PsychoacousticAudioJND``: Computes AudioLDM-compatible 16 kHz 64-bin Slaney log-mel
@@ -8,9 +8,13 @@ Provides the audio-domain components for Stage 1 of JND-guided adversarial illus
 2. ``project_audio_to_jnd``: JND-calibrated L_inf projection for unbounded log-mel tensors,
    mirroring ``Generate_JND_Matrix.project_to_jnd``.
 3. ``ImageBindKaldiMelGPU``: Fast GPU-native PyTorch equivalent of ImageBind's
-   ``waveform2melspec`` (16 kHz, 128-bin HTK Kaldi fbank, 3 x 2s clips, normalized),
+   ``waveform2melspec`` (16 kHz, 128-bin HTK Kaldi fbank, N x 2s clips, normalized),
    eliminating CPU<->GPU transfers inside high-query black-box attacks.
-4. ``AudioLDMVocoder``: Thin wrapper around ``cvssp/audioldm-m-full``'s pretrained
+4. ``AudioCLIPWaveformPreprocessorGPU``: GPU-native polyphase resampler converting 16 kHz
+   vocoded waveforms to AudioCLIP's 44.1 kHz input format without CPU roundtrips.
+5. ``build_audio_encoder_preprocessor``: Factory selecting the encoder-specific waveform
+   preprocessor (ImageBind vs. AudioCLIP).
+6. ``AudioLDMVocoder``: Thin wrapper around ``cvssp/audioldm-m-full``'s pretrained
    ``SpeechT5HifiGan`` vocoder (16 kHz, 64 Slaney mel bins, pretrained on AudioSet + AudioCaps).
 """
 
@@ -376,6 +380,70 @@ class ImageBindKaldiMelGPU(nn.Module):
         fbanks = self.waveform_clip_to_fbank(stacked)  # [B*3, 1, 128, 204]
         fbanks = (fbanks - self.mean) / self.std
         return fbanks.reshape(B, self.clips_per_video, 1, self.num_mel_bins, self.target_length)
+
+
+class AudioCLIPWaveformPreprocessorGPU(nn.Module):
+    """GPU-native waveform resampler preparing 16 kHz vocoded audio for AudioCLIP (44.1 kHz).
+
+    AudioCLIP's ``ESResNeXtFBSP`` audio tower expects float32 waveforms in ``[-1, 1]``
+    sampled at 44,100 Hz (matching ``dataset_utils.AudioDataset``). Resampling AudioLDM's
+    16 kHz vocoded waveforms to 44.1 kHz on GPU maps 0-8 kHz to AudioCLIP's exact physical
+    frequency bins with zero CPU roundtrips.
+    """
+
+    def __init__(
+        self,
+        orig_sample_rate: int = 16000,
+        target_sample_rate: int = 44100,
+    ) -> None:
+        super().__init__()
+        self.orig_sample_rate = int(orig_sample_rate)
+        self.target_sample_rate = int(target_sample_rate)
+        if self.orig_sample_rate != self.target_sample_rate:
+            import torchaudio
+
+            self.resampler: nn.Module | None = torchaudio.transforms.Resample(
+                orig_freq=self.orig_sample_rate,
+                new_freq=self.target_sample_rate,
+            )
+        else:
+            self.resampler = None
+
+    def forward(self, wav_batch: Tensor) -> Tensor:
+        """Convert [B, T_orig] (or [T_orig]) waveforms to [B, T_target] float32 AudioCLIP inputs."""
+        if wav_batch.ndim == 1:
+            wav_batch = wav_batch.unsqueeze(0)
+        if wav_batch.ndim == 3 and wav_batch.shape[1] == 1:
+            wav_batch = wav_batch.squeeze(1)
+        if wav_batch.ndim != 2:
+            raise ValueError(f"Expected 1D/2D waveform [B, T], got shape {tuple(wav_batch.shape)}")
+
+        with torch.autocast(device_type=wav_batch.device.type, enabled=False):
+            x = wav_batch.float()
+            if self.resampler is not None:
+                x = self.resampler(x)
+            return x
+
+
+def build_audio_encoder_preprocessor(
+    model_flag: str,
+    *,
+    sample_rate: int = 16000,
+    clips_per_video: int = 3,
+    audioclip_sample_rate: int = 44100,
+) -> nn.Module:
+    """Return the GPU waveform-to-encoder-input preprocessor for a supported audio encoder."""
+    if model_flag == "imagebind":
+        return ImageBindKaldiMelGPU(
+            sample_rate=sample_rate,
+            clips_per_video=clips_per_video,
+        )
+    if model_flag in ("audioclip", "audioclip_partial"):
+        return AudioCLIPWaveformPreprocessorGPU(
+            orig_sample_rate=sample_rate,
+            target_sample_rate=audioclip_sample_rate,
+        )
+    raise NotImplementedError(f"Unsupported vocoded audio model_flag={model_flag!r}")
 
 
 class AudioLDMVocoder(nn.Module):
