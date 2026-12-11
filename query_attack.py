@@ -56,6 +56,7 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     config['checkpoint_every'] = int(config.get('checkpoint_every', 5000))
     config['use_amp'] = bool(config.get('use_amp', True))
     config['metrics_save_every'] = int(config.get('metrics_save_every', 500))
+    config['full_flag'] = config.get('full_flag', None)
     return config
 
 
@@ -317,7 +318,10 @@ def square_attack_linf(
         label_embeddings.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
     )
 
-    x_best_model = x_best.unsqueeze(2) if audio_multi_clip else x_best
+    if modality == 'vision':
+        x_best_model = norm(x_best)
+    else:
+        x_best_model = x_best.unsqueeze(2) if audio_multi_clip else x_best
     embeds = _forward_model(
         model,
         x_best_model,
@@ -346,7 +350,7 @@ def square_attack_linf(
 
     time_start = time.time()
     for i_iter in range(start_iter, n_iters - 1):
-        idx_to_fool = margin_min > 0
+        idx_to_fool = np.ones(x.shape[0], dtype=bool) if full_flag else (margin_min > 0)
         if not np.any(idx_to_fool):
             break
         x_curr, x_best_curr, y_curr = x[idx_to_fool], x_best[idx_to_fool], y[idx_to_fool]
@@ -405,7 +409,10 @@ def square_attack_linf(
         for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws)):
             x_new[i_img, :, ch:ch + s, cw:cw + s] = cand_wins[i_img]
 
-        x_new_model = x_new.unsqueeze(2) if audio_multi_clip else x_new
+        if modality == 'vision':
+            x_new_model = norm(x_new)
+        else:
+            x_new_model = x_new.unsqueeze(2) if audio_multi_clip else x_new
         embeds = _forward_model(
             model,
             x_new_model,
@@ -746,7 +753,7 @@ def main():
     chunks_dir = out_path / 'chunks'
     chunks_dir.mkdir(parents=True, exist_ok=True)
 
-    full_flag = "full" in output_dir
+    full_flag = bool(config['full_flag']) if config['full_flag'] is not None else ("full" in output_dir)
     print('Full_flag: ', full_flag)
 
     hybrid = input_images_file is not None
@@ -937,11 +944,11 @@ def main():
                 metrics_save_every=metrics_save_every,
             )
             norm_x_adv = norm(x_adv) if modality == 'vision' else x_adv
-            x_adv_model = x_adv.unsqueeze(2) if modality == 'audio' and x_adv.ndim == 4 and x_adv.shape[1] == 3 else x_adv
             norm_x_adv_model = norm_x_adv.unsqueeze(2) if modality == 'audio' and norm_x_adv.ndim == 4 and norm_x_adv.shape[1] == 3 else norm_x_adv
+            gt_model = gt.unsqueeze(2) if modality == 'audio' and gt.ndim == 4 and gt.shape[1] == 3 else gt
             gt_embeddings = _forward_model(
                 model,
-                norm_x_adv_model.to(device),
+                gt_model.to(device),
                 modality,
                 normalize=normalize_embeddings,
                 amp_enabled=amp_enabled,
@@ -949,7 +956,7 @@ def main():
             ).detach().float().cpu()
             embeds_t = _forward_model(
                 model,
-                x_adv_model.to(device),
+                norm_x_adv_model.to(device),
                 modality,
                 normalize=normalize_embeddings,
                 amp_enabled=amp_enabled,

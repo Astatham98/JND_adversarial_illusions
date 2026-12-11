@@ -71,6 +71,10 @@ def _looks_like_audioldm_mel64(batch: torch.Tensor) -> bool:
     )
 
 
+_CLIP_IMG_MEAN = (0.48145466, 0.4578275, 0.40821073)
+_CLIP_IMG_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
 def _prepare_batch(
     batch_np: np.ndarray,
     *,
@@ -79,9 +83,14 @@ def _prepare_batch(
     device: str,
     audio_preprocessor: Optional[torch.nn.Module],
     clips_per_video: int,
+    unnorm_vision: bool = False,
 ) -> torch.Tensor:
     batch = torch.from_numpy(np.asarray(batch_np)).float().to(device)
-    if modality == "audio":
+    if modality == "vision" and unnorm_vision:
+        mean = torch.tensor(_CLIP_IMG_MEAN, device=batch.device, dtype=batch.dtype).view(1, -1, 1, 1)
+        std = torch.tensor(_CLIP_IMG_STD, device=batch.device, dtype=batch.dtype).view(1, -1, 1, 1)
+        batch = (batch * std) + mean
+    elif modality == "audio":
         if _looks_like_audioldm_mel64(batch):
             raise ValueError(
                 f"Input tensor has shape {tuple(batch.shape)}, which looks like an AudioLDM "
@@ -114,6 +123,7 @@ def extract_and_save_embeddings(
     clips_per_video: int = 3,
     sample_rate: int = 16000,
     audioclip_sample_rate: int = 44100,
+    unnorm_vision: bool = False,
     overwrite: bool = False,
     show_progress: bool = True,
 ) -> Dict[str, Path]:
@@ -204,6 +214,7 @@ def extract_and_save_embeddings(
                     device=resolved_device,
                     audio_preprocessor=resolved_audio_preproc,
                     clips_per_video=clips_per_video,
+                    unnorm_vision=unnorm_vision,
                 )
                 emb = loaded_model.forward(batch, modality, normalize=normalize)
                 embs_chunks.append(emb.detach().cpu().float().numpy())
@@ -238,6 +249,11 @@ def main() -> None:
         default=44100,
         help="Target sample rate for AudioCLIP audio encoding",
     )
+    parser.add_argument(
+        "--unnorm",
+        action="store_true",
+        help="Unnormalize CLIP-normalized vision tensors back to [0, 1] before encoding (legacy pre-fix query_attack outputs only)",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Recompute existing *_embs.npy files")
     args = parser.parse_args()
 
@@ -251,6 +267,7 @@ def main() -> None:
         clips_per_video=args.clips_per_video,
         sample_rate=args.sample_rate,
         audioclip_sample_rate=args.audioclip_sample_rate,
+        unnorm_vision=args.unnorm,
         overwrite=args.overwrite,
     )
     for stem, path in saved.items():

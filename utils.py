@@ -28,8 +28,9 @@ def unnorm(tensor, mean=IMG_MEAN, std=IMG_STD):
     dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
     t = tensor.to(dtype=dtype)
     if not isinstance(mean, (float, int)):
-        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(1, -1, 1, 1)
-        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(1, -1, 1, 1)
+        shape = (1, -1, 1, 1) if t.ndim == 4 else (-1, 1, 1)
+        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(*shape)
+        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(*shape)
         return (t * std_t) + mean_t
     return (t * std) + mean
 
@@ -38,8 +39,9 @@ def norm(tensor, mean=IMG_MEAN, std=IMG_STD):
     dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
     t = tensor.to(dtype=dtype)
     if not isinstance(mean, (float, int)):
-        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(1, -1, 1, 1)
-        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(1, -1, 1, 1)
+        shape = (1, -1, 1, 1) if t.ndim == 4 else (-1, 1, 1)
+        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(*shape)
+        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(*shape)
         return (t - mean_t) / std_t
     return (t - mean) / std
 
