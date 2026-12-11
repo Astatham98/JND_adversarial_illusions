@@ -77,11 +77,16 @@ class SDXLIPAdapterGenerator:
 
         self.device = device
         self.dtype = dtype
-        self.pipe = StableDiffusionXLPipeline.from_pretrained(
-            base_model,
-            torch_dtype=dtype,
-            use_safetensors=True,
-        )
+        load_kwargs = {"torch_dtype": dtype, "use_safetensors": True}
+        if dtype == torch.float16:
+            try:
+                self.pipe = StableDiffusionXLPipeline.from_pretrained(
+                    base_model, variant="fp16", **load_kwargs
+                )
+            except Exception:
+                self.pipe = StableDiffusionXLPipeline.from_pretrained(base_model, **load_kwargs)
+        else:
+            self.pipe = StableDiffusionXLPipeline.from_pretrained(base_model, **load_kwargs)
         try:
             # Skip loading the 3.7 GB CLIP image_encoder since we pass precomputed ip_adapter_image_embeds
             self.pipe.load_ip_adapter(
@@ -186,6 +191,8 @@ def main() -> None:
                 seed=args.seed + idx,
             )
             img.save(img_path)
+            if device == "cuda":
+                torch.cuda.empty_cache()
         manifest.append({"index": idx, "image_path": str(img_path)})
 
     with open(out_dir / "manifest.json", "w") as f:
