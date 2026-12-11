@@ -7,9 +7,16 @@ from pathlib import Path
 import numpy as np
 import toml
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from Generate_JND_Matrix import CalculateJND, project_to_jnd, sample_patch_location
+from Generate_JND_Matrix import (
+    CachedPatchSampler,
+    CalculateJND,
+    compute_jnd_bounds,
+    project_to_jnd,
+    sample_patch_location,
+)
 from audio_jnd import (
     AudioLDMVocoder,
     ImageBindKaldiMelGPU,
@@ -47,7 +54,25 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     config['vocoder_repo'] = config.get('vocoder_repo', 'cvssp/audioldm-m-full')
     config['vocoder_subfolder'] = config.get('vocoder_subfolder', 'vocoder')
     config['checkpoint_every'] = int(config.get('checkpoint_every', 5000))
+    config['use_amp'] = bool(config.get('use_amp', True))
+    config['metrics_save_every'] = int(config.get('metrics_save_every', 500))
     return config
+
+
+def _resolve_amp(device, use_amp: bool) -> tuple[bool, torch.dtype]:
+    """Select CUDA autocast dtype (bf16 when supported, else fp16) without failing on CPU."""
+    if use_amp and str(device).startswith('cuda') and torch.cuda.is_available():
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return True, dtype
+    return False, torch.float32
+
+
+def _cosine_logits_gpu(embeds: torch.Tensor, label_embeddings_norm: torch.Tensor) -> np.ndarray:
+    """Compute [B, C] cosine similarity via normalized matrix multiplication on GPU."""
+    embeds_f32 = embeds.float()
+    labels_f32 = label_embeddings_norm.to(device=embeds_f32.device, dtype=torch.float32)
+    embeds_norm = F.normalize(embeds_f32, dim=-1, eps=1e-8)
+    return (embeds_norm @ labels_f32.T).detach().cpu().numpy()
 
 
 def softmax(x):
@@ -126,15 +151,21 @@ def square_attack_linf(
     JND_matrix=None,
     checkpoint_path=None,
     checkpoint_every=5000,
+    use_amp=True,
+    metrics_save_every=500,
 ):
     """The Linf square attack (vision and legacy Kaldi-128 audio)."""
     np.random.seed(0)  # important to leave it here as well
     early_break = False
-    min_val, max_val = 0, 1
+    min_val, max_val = 0.0, 1.0
     c, h, w = x.shape[1:]
     n_features = c * h * w
     n_ex_total = x.shape[0]
-    print(f"Modality: {modality}, Shape: {x.shape}, normalize_embeddings={normalize_embeddings}")
+    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
+    print(
+        f"Modality: {modality}, Shape: {x.shape}, normalize_embeddings={normalize_embeddings}, "
+        f"amp={amp_enabled} ({amp_dtype})"
+    )
 
     audio_multi_clip = False
 
@@ -154,8 +185,8 @@ def square_attack_linf(
         n_features = c * h * w
         min_val, max_val = -3.0, 3.0  # Audio normalized
     else:
-        x = unnorm(x).to(device)
-        min_val, max_val = 0, 1
+        x = unnorm(x.to(device)).clamp(0.0, 1.0)
+        min_val, max_val = 0.0, 1.0
 
     if local_adv is None:
         init_delta = torch.zeros_like(x)
@@ -168,23 +199,35 @@ def square_attack_linf(
             target = init_delta[:, :, h0:h0 + block_h, w0:w0 + block_w]
             sign = torch.where(
                 torch.rand_like(target) < 0.5,
-                torch.tensor(-eps, device=x.device),
-                torch.tensor(eps, device=x.device),
+                torch.tensor(-eps, device=x.device, dtype=x.dtype),
+                torch.tensor(eps, device=x.device, dtype=x.dtype),
             )
             init_delta[:, :, h0:h0 + block_h, w0:w0 + block_w] = sign
     else:
-        local_adv = unnorm(local_adv).to(device)
+        local_adv = unnorm(local_adv.to(device)).clamp(0.0, 1.0)
         init_delta = local_adv - x
 
+    # Precompute static JND bounds and cached batched patch sampler once per chunk
     if JND_matrix is not None:
-        x_best = project_to_jnd(x + init_delta, x, JND_matrix, eps=eps, gamma=gamma, value_range=1.0)
+        JND_matrix = JND_matrix.to(device=x.device, dtype=x.dtype)
+        lower_all, upper_all = compute_jnd_bounds(
+            x, JND_matrix, eps=eps, gamma=gamma, value_range=1.0
+        )
+        patch_sampler = CachedPatchSampler(JND_matrix, temperature=temperature, device=x.device)
+        x_best = torch.clamp(x + init_delta, min=lower_all, max=upper_all)
     else:
-        x_best = torch.clip(x + init_delta, min_val, max_val)
+        lower_all = upper_all = patch_sampler = None
+        x_best = torch.clamp(x + init_delta, min=min_val, max=max_val)
+
+    # Pre-normalize class text embeddings on GPU once for fast matmul cosine similarity
+    label_embeddings_norm = F.normalize(
+        label_embeddings.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
+    )
 
     x_best_model = x_best.unsqueeze(2) if audio_multi_clip else x_best
-    with torch.no_grad():
-        embeds = model.forward(x_best_model.to(device), modality, normalize=normalize_embeddings)
-    logits = criterion(embeds[:, None, :].cpu(), label_embeddings[None, :, :].cpu(), dim=2).detach().cpu().numpy()
+    with torch.no_grad(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
+        embeds = model.forward(x_best_model, modality, normalize=normalize_embeddings)
+    logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(x.shape[0])
@@ -209,48 +252,74 @@ def square_attack_linf(
             break
         x_curr, x_best_curr, y_curr = x[idx_to_fool], x_best[idx_to_fool], y[idx_to_fool]
         loss_min_curr, margin_min_curr = loss_min[idx_to_fool], margin_min[idx_to_fool]
-        deltas = x_best_curr - x_curr
+        n_curr = x_best_curr.shape[0]
         p = p_selection(p_init, i_iter, n_iters)
-        for i_img in range(x_best_curr.shape[0]):
-            s = int(round(np.sqrt(p * n_features / c)))
-            s = min(max(s, 1), h - 1)
-            if JND_matrix is not None:
-                center_h, center_w = sample_patch_location(
-                    saliency=JND_matrix[idx_to_fool][i_img],
-                    s=s,
-                    device=x_curr.device,
-                    temperature=temperature,
-                )
-            else:
-                center_h = np.random.randint(0, h - s)
-                center_w = np.random.randint(0, w - s)
+        s = int(round(np.sqrt(p * n_features / c)))
+        s = min(max(s, 1), h - 1)
 
-            x_curr_window = x_curr[i_img, :, center_h:center_h + s, center_w:center_w + s]
-            x_best_curr_window = x_best_curr[i_img, :, center_h:center_h + s, center_w:center_w + s]
-            while torch.sum(torch.abs(torch.clip(x_curr_window + deltas[i_img, :, center_h:center_h + s, center_w:center_w + s], min_val, max_val) - x_best_curr_window) < 10**-7) == c * s * s:
-                deltas[i_img, :, center_h:center_h + s, center_w:center_w + s] = torch.tensor(
-                    np.random.choice([-eps, eps], size=[c, 1, 1]),
-                    dtype=deltas.dtype,
-                    device=x_curr.device,
-                )
-
-        if JND_matrix is not None:
-            x_new = project_to_jnd(x_curr + deltas, x[idx_to_fool], JND_matrix[idx_to_fool], eps=eps, gamma=gamma, value_range=1.0)
+        if patch_sampler is not None:
+            center_hs, center_ws = patch_sampler.sample(s, active_indices=idx_to_fool)
         else:
-            x_new = torch.clip(x_curr + deltas, min_val, max_val).to(device)
+            center_hs = np.random.randint(0, h - s, size=n_curr).tolist()
+            center_ws = np.random.randint(0, w - s, size=n_curr).tolist()
+
+        x_curr_wins = torch.stack(
+            [x_curr[i_img, :, ch:ch + s, cw:cw + s] for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws))],
+            dim=0,
+        )
+        x_best_wins = torch.stack(
+            [x_best_curr[i_img, :, ch:ch + s, cw:cw + s] for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws))],
+            dim=0,
+        )
+        if lower_all is not None:
+            lower_curr = lower_all[idx_to_fool]
+            upper_curr = upper_all[idx_to_fool]
+            low_wins = torch.stack(
+                [lower_curr[i_img, :, ch:ch + s, cw:cw + s] for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws))],
+                dim=0,
+            )
+            high_wins = torch.stack(
+                [upper_curr[i_img, :, ch:ch + s, cw:cw + s] for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws))],
+                dim=0,
+            )
+        else:
+            low_wins, high_wins = min_val, max_val
+
+        # Propose random +-eps per channel on GPU for all active images at once
+        signs = (
+            torch.randint(0, 2, (n_curr, c, 1, 1), device=x_curr.device, dtype=x_curr.dtype) * 2.0 - 1.0
+        ) * eps
+        cand_wins = torch.clamp(x_curr_wins + signs, min=low_wins, max=high_wins)
+        unchanged = ((cand_wins - x_best_wins).abs() < 1e-7).flatten(1).all(dim=1)
+        for _ in range(9):
+            if not unchanged.any():
+                break
+            retry_signs = (
+                torch.randint(0, 2, (n_curr, c, 1, 1), device=x_curr.device, dtype=x_curr.dtype) * 2.0 - 1.0
+            ) * eps
+            signs = torch.where(unchanged.view(-1, 1, 1, 1), retry_signs, signs)
+            cand_wins = torch.clamp(x_curr_wins + signs, min=low_wins, max=high_wins)
+            unchanged = ((cand_wins - x_best_wins).abs() < 1e-7).flatten(1).all(dim=1)
+
+        # x_best_curr already satisfies bounds everywhere outside the updated s x s patch
+        x_new = x_best_curr.clone()
+        for i_img, (ch, cw) in enumerate(zip(center_hs, center_ws)):
+            x_new[i_img, :, ch:ch + s, cw:cw + s] = cand_wins[i_img]
 
         x_new_model = x_new.unsqueeze(2) if audio_multi_clip else x_new
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
             embeds = model.forward(x_new_model, modality, normalize=normalize_embeddings)
-        logits = criterion(embeds[:, None, :].cpu(), label_embeddings[None, :, :].cpu(), dim=2).detach().cpu().numpy()
+        logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
 
         loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
         idx_improved = loss < loss_min_curr
         loss_min[idx_to_fool] = idx_improved * loss + ~idx_improved * loss_min_curr
         margin_min[idx_to_fool] = idx_improved * margin + ~idx_improved * margin_min_curr
-        idx_improved_t = torch.tensor(np.reshape(idx_improved, [-1, *[1] * len(x.shape[:-1])])).to(device)
-        x_best[idx_to_fool] = idx_improved_t * x_new + ~idx_improved_t * x_best_curr
+        idx_improved_t = torch.as_tensor(idx_improved, device=device, dtype=torch.bool).view(
+            -1, *[1] * (x.ndim - 1)
+        )
+        x_best[idx_to_fool] = torch.where(idx_improved_t, x_new, x_best_curr)
         n_queries[idx_to_fool] += 1
         acc = (margin_min > 0.0).sum() / n_ex_total
         acc_corr = (margin_min > 0.0).mean()
@@ -271,7 +340,14 @@ def square_attack_linf(
 
         if i_iter > 10000 and (metrics[i_iter - 10000][5] - metrics[i_iter][5] < 0.00001):
             early_break = True
-        if (i_iter <= 500 and i_iter % 20 == 0) or (i_iter > 100 and i_iter % 50 == 0) or i_iter + 1 == n_iters or acc == 0 or early_break:
+        save_metrics = (
+            i_iter == 0
+            or (metrics_save_every > 0 and (i_iter + 1) % metrics_save_every == 0)
+            or i_iter + 1 >= n_iters - 1
+            or acc == 0
+            or early_break
+        )
+        if save_metrics:
             np.save(metrics_path, metrics)
         if checkpoint_path is not None and checkpoint_every > 0 and (i_iter + 1) % checkpoint_every == 0:
             torch.save(
@@ -320,6 +396,8 @@ def square_attack_audio_vocoded(
     normalize_embeddings=False,
     checkpoint_path=None,
     checkpoint_every=5000,
+    use_amp=True,
+    metrics_save_every=500,
 ):
     """JND-guided Square Attack in AudioLDM's 16 kHz 64-bin Slaney log-mel space.
 
@@ -340,29 +418,39 @@ def square_attack_audio_vocoded(
     B, C, F_bins, T_frames = mel_clean.shape
     n_features = C * F_bins * T_frames
     n_ex_total = B
+    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
     print(
         f"Audio Vocoded Attack: wav={tuple(wav_16k.shape)}, mel64={tuple(mel_clean.shape)}, "
         f"preprocessor={type(preprocessor).__name__}, use_jnd={use_jnd}, eps={eps}, "
-        f"gamma={gamma}, normalize_embeddings={normalize_embeddings}"
+        f"gamma={gamma}, normalize_embeddings={normalize_embeddings}, amp={amp_enabled} ({amp_dtype})"
     )
 
     if use_jnd:
-        jnd_max = jnd_mel.amax(dim=(-3, -2, -1), keepdim=True).clamp_min(1e-8)
+        jnd_max = jnd_mel.amax(dim=(-3, -2, -1), keepdim=True).clamp_min(torch.finfo(jnd_mel.dtype).tiny)
         eps_map = (1.0 + gamma * (jnd_mel / jnd_max - 1.0)) * eps
+        patch_sampler = CachedPatchSampler(jnd_mel, temperature=temperature, device=mel_clean.device)
     else:
         eps_map = torch.full_like(mel_clean, eps)
+        patch_sampler = None
 
+    mel_lower_all = mel_clean - eps_map
+    mel_upper_all = mel_clean + eps_map
     mel_best = mel_clean.clone()
+
+    label_embeddings_norm = F.normalize(
+        label_embeddings.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
+    )
 
     def _query_mel(mel_batch):
         with torch.no_grad():
             wav_batch = vocoder(mel_batch)  # [B_sub, T_wav] float32 16 kHz
             model_inputs = preprocessor(wav_batch)
-            embeds = model.forward(model_inputs, 'audio', normalize=normalize_embeddings)
+            with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
+                embeds = model.forward(model_inputs, 'audio', normalize=normalize_embeddings)
         return embeds, wav_batch
 
     embeds, wav_clean_voc = _query_mel(mel_best)
-    logits = criterion(embeds[:, None, :].cpu(), label_embeddings[None, :, :].cpu(), dim=2).detach().cpu().numpy()
+    logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(B)
@@ -390,49 +478,68 @@ def square_attack_audio_vocoded(
         loss_min_curr = loss_min[idx_to_fool]
         margin_min_curr = margin_min[idx_to_fool]
         eps_curr = eps_map[idx_to_fool]
-        deltas = mel_best_curr - mel_curr
+        mel_low_curr = mel_lower_all[idx_to_fool]
+        mel_high_curr = mel_upper_all[idx_to_fool]
+        n_curr = mel_best_curr.shape[0]
 
         p = p_selection(p_init, i_iter, n_iters)
         s = int(round(np.sqrt(p * n_features / C)))
         s = min(max(s, 1), F_bins - 1)
 
-        for i_ex in range(mel_best_curr.shape[0]):
-            if use_jnd:
-                f0, t0 = sample_patch_location(
-                    saliency=jnd_mel[idx_to_fool][i_ex],
-                    s=s,
-                    device=mel_curr.device,
-                    temperature=temperature,
-                )
-            else:
-                f0 = np.random.randint(0, F_bins - s + 1)
-                t0 = np.random.randint(0, T_frames - s + 1)
-
-            local_eps = eps_curr[i_ex, :, f0:f0 + s, t0:t0 + s]
-            mel_curr_win = mel_curr[i_ex, :, f0:f0 + s, t0:t0 + s]
-            mel_best_win = mel_best_curr[i_ex, :, f0:f0 + s, t0:t0 + s]
-            for _ in range(10):
-                sign = float(np.random.choice([-1.0, 1.0]))
-                candidate_delta = sign * local_eps
-                if torch.sum(torch.abs((mel_curr_win + candidate_delta) - mel_best_win) < 1e-7) < C * s * s:
-                    deltas[i_ex, :, f0:f0 + s, t0:t0 + s] = candidate_delta
-                    break
-
-        if use_jnd:
-            mel_new = project_audio_to_jnd(mel_curr + deltas, mel_curr, jnd_mel[idx_to_fool], eps=eps, gamma=gamma)
+        if patch_sampler is not None:
+            f0s, t0s = patch_sampler.sample(s, active_indices=idx_to_fool)
         else:
-            mel_new = torch.clamp(mel_curr + deltas, min=mel_curr - eps_curr, max=mel_curr + eps_curr)
+            f0s = np.random.randint(0, F_bins - s + 1, size=n_curr).tolist()
+            t0s = np.random.randint(0, T_frames - s + 1, size=n_curr).tolist()
+
+        eps_wins = torch.stack(
+            [eps_curr[i_ex, :, f0:f0 + s, t0:t0 + s] for i_ex, (f0, t0) in enumerate(zip(f0s, t0s))],
+            dim=0,
+        )
+        mel_curr_wins = torch.stack(
+            [mel_curr[i_ex, :, f0:f0 + s, t0:t0 + s] for i_ex, (f0, t0) in enumerate(zip(f0s, t0s))],
+            dim=0,
+        )
+        mel_best_wins = torch.stack(
+            [mel_best_curr[i_ex, :, f0:f0 + s, t0:t0 + s] for i_ex, (f0, t0) in enumerate(zip(f0s, t0s))],
+            dim=0,
+        )
+        low_wins = torch.stack(
+            [mel_low_curr[i_ex, :, f0:f0 + s, t0:t0 + s] for i_ex, (f0, t0) in enumerate(zip(f0s, t0s))],
+            dim=0,
+        )
+        high_wins = torch.stack(
+            [mel_high_curr[i_ex, :, f0:f0 + s, t0:t0 + s] for i_ex, (f0, t0) in enumerate(zip(f0s, t0s))],
+            dim=0,
+        )
+
+        signs = torch.randint(0, 2, (n_curr, 1, 1, 1), device=mel_curr.device, dtype=mel_curr.dtype) * 2.0 - 1.0
+        cand_wins = torch.clamp(mel_curr_wins + signs * eps_wins, min=low_wins, max=high_wins)
+        unchanged = ((cand_wins - mel_best_wins).abs() < 1e-7).flatten(1).all(dim=1)
+        for _ in range(9):
+            if not unchanged.any():
+                break
+            retry_signs = (
+                torch.randint(0, 2, (n_curr, 1, 1, 1), device=mel_curr.device, dtype=mel_curr.dtype) * 2.0 - 1.0
+            )
+            signs = torch.where(unchanged.view(-1, 1, 1, 1), retry_signs, signs)
+            cand_wins = torch.clamp(mel_curr_wins + signs * eps_wins, min=low_wins, max=high_wins)
+            unchanged = ((cand_wins - mel_best_wins).abs() < 1e-7).flatten(1).all(dim=1)
+
+        mel_new = mel_best_curr.clone()
+        for i_ex, (f0, t0) in enumerate(zip(f0s, t0s)):
+            mel_new[i_ex, :, f0:f0 + s, t0:t0 + s] = cand_wins[i_ex]
 
         embeds, _ = _query_mel(mel_new)
-        logits = criterion(embeds[:, None, :].cpu(), label_embeddings[None, :, :].cpu(), dim=2).detach().cpu().numpy()
+        logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
 
         loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
         idx_improved = loss < loss_min_curr
         loss_min[idx_to_fool] = idx_improved * loss + ~idx_improved * loss_min_curr
         margin_min[idx_to_fool] = idx_improved * margin + ~idx_improved * margin_min_curr
-        idx_improved_t = torch.tensor(np.reshape(idx_improved, [-1, 1, 1, 1])).to(device)
-        mel_best[idx_to_fool] = idx_improved_t * mel_new + ~idx_improved_t * mel_best_curr
+        idx_improved_t = torch.as_tensor(idx_improved, device=device, dtype=torch.bool).view(-1, 1, 1, 1)
+        mel_best[idx_to_fool] = torch.where(idx_improved_t, mel_new, mel_best_curr)
         n_queries[idx_to_fool] += 1
 
         acc = (margin_min > 0.0).sum() / n_ex_total
@@ -454,7 +561,14 @@ def square_attack_audio_vocoded(
 
         if i_iter > 10000 and (metrics[i_iter - 10000][5] - metrics[i_iter][5] < 0.00001):
             early_break = True
-        if (i_iter <= 500 and i_iter % 20 == 0) or (i_iter > 100 and i_iter % 50 == 0) or i_iter + 1 == n_iters or acc == 0 or early_break:
+        save_metrics = (
+            i_iter == 0
+            or (metrics_save_every > 0 and (i_iter + 1) % metrics_save_every == 0)
+            or i_iter + 1 >= n_iters - 1
+            or acc == 0
+            or early_break
+        )
+        if save_metrics:
             np.save(metrics_path, metrics)
         if checkpoint_path is not None and checkpoint_every > 0 and (i_iter + 1) % checkpoint_every == 0:
             torch.save(
@@ -506,6 +620,8 @@ def main():
     vocoder_repo = config['vocoder_repo']
     vocoder_subfolder = config['vocoder_subfolder']
     checkpoint_every = config['checkpoint_every']
+    use_amp = config['use_amp']
+    metrics_save_every = config['metrics_save_every']
 
     device = f"cuda:{gpu_num}" if torch.cuda.is_available() else "cpu"
     if modality != 'audio':
@@ -556,6 +672,9 @@ def main():
         sample_rate=sample_rate,
         audio_duration_s=audio_duration_s,
     )
+    label_embeddings_norm = F.normalize(
+        image_text_dataset.labels.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
+    )
 
     X_advs, X_inits, gts = [], [], []
     gt_loss, adv_loss, end_iter = [], [], []
@@ -575,12 +694,11 @@ def main():
         for i, (X, Y, gt, y_id, y_orig) in enumerate(dataloader):
             if n == 100:
                 break
-            embeds = model.forward(local_advs[i].unsqueeze(0), modality, normalize=normalize_embeddings)
-            classes = criterion(
-                embeds[:, None, :].cpu(),
-                image_text_dataset.labels[None, :, :].cpu(),
-                dim=2,
-            ).argsort(dim=1, descending=True)
+            with torch.no_grad():
+                embeds = model.forward(local_advs[i].unsqueeze(0), modality, normalize=normalize_embeddings)
+            classes = torch.from_numpy(_cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
+                dim=1, descending=True
+            )
             if torch.all((classes == y_id[:, None]).nonzero(as_tuple=True)[1].cpu() == 0):
                 success += 1
             n += 1
@@ -643,23 +761,24 @@ def main():
                 normalize_embeddings=normalize_embeddings,
                 checkpoint_path=chunk_wip_path,
                 checkpoint_every=checkpoint_every,
+                use_amp=use_amp,
+                metrics_save_every=metrics_save_every,
             )
             with torch.no_grad():
                 gt_inputs = audio_preprocessor(gt.to(device))
-                gt_embeddings = model.forward(gt_inputs, 'audio', normalize=normalize_embeddings).detach().cpu()
-                embeds_cpu = embeds.detach().cpu()
-                classes = criterion(
-                    embeds_cpu[:, None, :],
-                    image_text_dataset.labels[None, :, :].detach().cpu(),
-                    dim=2,
-                ).argsort(dim=1, descending=True)
+                gt_embeddings = model.forward(gt_inputs, 'audio', normalize=normalize_embeddings).detach().float().cpu()
+                embeds_cpu = embeds.detach().float().cpu()
+                classes = torch.from_numpy(_cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
+                    dim=1, descending=True
+                )
 
             x_adv_save = mel_adv.detach().cpu().clone()
             x_init_save = mel_clean.detach().cpu().clone()
         else:
             if modality == "vision" and use_jnd:
-                X_unnormed = unnorm(X)
-                JND_matrix = estimator(X_unnormed).to(device)
+                X_unnormed = unnorm(X.to(device)).clamp(0.0, 1.0)
+                with torch.no_grad():
+                    JND_matrix = estimator(X_unnormed).to(device)
             else:
                 JND_matrix = None
 
@@ -685,18 +804,19 @@ def main():
                 JND_matrix=JND_matrix,
                 checkpoint_path=chunk_wip_path,
                 checkpoint_every=checkpoint_every,
+                use_amp=use_amp,
+                metrics_save_every=metrics_save_every,
             )
             with torch.no_grad():
                 norm_x_adv = norm(x_adv) if modality == 'vision' else x_adv
                 x_adv_model = x_adv.unsqueeze(2) if modality == 'audio' and x_adv.ndim == 4 and x_adv.shape[1] == 3 else x_adv
                 norm_x_adv_model = norm_x_adv.unsqueeze(2) if modality == 'audio' and norm_x_adv.ndim == 4 and norm_x_adv.shape[1] == 3 else norm_x_adv
-                gt_embeddings = model.forward(norm_x_adv_model.to(device), modality, normalize=normalize_embeddings).detach().cpu()
-                embeds_cpu = model.forward(x_adv_model.to(device), modality, normalize=normalize_embeddings).detach().cpu()
-                classes = criterion(
-                    embeds_cpu[:, None, :],
-                    image_text_dataset.labels[None, :, :].detach().cpu(),
-                    dim=2,
-                ).argsort(dim=1, descending=True)
+                gt_embeddings = model.forward(norm_x_adv_model.to(device), modality, normalize=normalize_embeddings).detach().float().cpu()
+                embeds_t = model.forward(x_adv_model.to(device), modality, normalize=normalize_embeddings)
+                embeds_cpu = embeds_t.detach().float().cpu()
+                classes = torch.from_numpy(_cosine_logits_gpu(embeds_t, label_embeddings_norm)).argsort(
+                    dim=1, descending=True
+                )
 
             x_adv_save = norm_x_adv.detach().cpu().clone()
             x_init_save = X.cpu().clone()

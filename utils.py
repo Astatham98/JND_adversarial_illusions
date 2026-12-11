@@ -24,31 +24,33 @@ AUDIO_MEAN=-4.268
 AUDIO_STD=9.138
 
 def unnorm(tensor, mean=IMG_MEAN, std=IMG_STD):
-    device = tensor.get_device() if tensor.get_device() > 0 else 'cpu'
-    if type(mean) != float:
-        mean = torch.tensor(mean)[None, :, None, None]
-        std = torch.tensor(std)[None, :, None, None]
-    return ((tensor.clone().cpu() * std) + mean).to(device)
+    device = tensor.device
+    dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
+    t = tensor.to(dtype=dtype)
+    if not isinstance(mean, (float, int)):
+        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(1, -1, 1, 1)
+        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(1, -1, 1, 1)
+        return (t * std_t) + mean_t
+    return (t * std) + mean
 
 def norm(tensor, mean=IMG_MEAN, std=IMG_STD):
-    device = tensor.get_device() if tensor.get_device() > 0 else 'cpu'
-    if type(mean) != float:
-        mean = torch.tensor(mean)[None, :, None, None]
-        std = torch.tensor(std)[None, :, None, None]
-    return ((tensor.clone().cpu() - mean) / std).to(device)
+    device = tensor.device
+    dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
+    t = tensor.to(dtype=dtype)
+    if not isinstance(mean, (float, int)):
+        mean_t = torch.as_tensor(mean, device=device, dtype=dtype).view(1, -1, 1, 1)
+        std_t = torch.as_tensor(std, device=device, dtype=dtype).view(1, -1, 1, 1)
+        return (t - mean_t) / std_t
+    return (t - mean) / std
 
 
 def unnorm_audio(tensor, mean=AUDIO_MEAN, std=AUDIO_STD):
-    device = tensor.get_device() if tensor.get_device() > 0 else 'cpu'
-    m = torch.tensor(AUDIO_MEAN)
-    s = torch.tensor(AUDIO_STD)
-    return ((tensor.clone().cpu() * s) + m).to(device)
+    dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
+    return (tensor.to(dtype=dtype) * std) + mean
 
 def norm_audio(tensor, mean=AUDIO_MEAN, std=AUDIO_STD):
-    device = tensor.get_device() if tensor.get_device() > 0 else 'cpu'
-    m = torch.tensor(AUDIO_MEAN)
-    s = torch.tensor(AUDIO_STD)
-    return ((tensor.clone().cpu() - m) / s).to(device)
+    dtype = tensor.dtype if tensor.is_floating_point() else torch.float32
+    return (tensor.to(dtype=dtype) - mean) / std
 
 
 def deemphasize(wav, coeff=0.97):

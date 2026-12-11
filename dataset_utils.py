@@ -34,29 +34,50 @@ def get_embeddings(embs_file, labels, device, dataset_flag, model=None, batch_si
     if embs_file is not None and os.path.isfile(embs_file):
         print(f'Reading label embeddings from {embs_file}...')
         return torch.tensor(np.load(embs_file)).to(device)
-    
-    print(f'No label embeddings found. Generating...')
+
+    print('No label embeddings found. Generating...')
     if dataset_flag in TEMPLATES:
         labs = np.stack([TEMPLATES[dataset_flag].format(labels[i].split(',')[0]) for i in range(len(labels))])
     else:
         labs = labels
-    embs = []
 
-    for i in tqdm(range(int(np.ceil((len(labs) / batch_size))))):
-        batch = labs[i*batch_size:(i+1)*batch_size]
-        with torch.no_grad():
-            embs.append(model.cpu().forward(batch, 'text', normalize=False))
+    use_cuda = (not device_override) and str(device).startswith('cuda') and torch.cuda.is_available()
+    run_batch_size = min(batch_size, 64) if use_cuda else batch_size
+
+    def _encode_all(run_on_cuda: bool):
+        embs_list = []
+        if run_on_cuda:
+            model.to(device)
+            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            model.cpu()
+            amp_dtype = torch.float32
+        for i in tqdm(range(int(np.ceil(len(labs) / run_batch_size)))):
+            batch = labs[i * run_batch_size:(i + 1) * run_batch_size]
+            with torch.no_grad(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=run_on_cuda):
+                out = model.forward(batch, 'text', normalize=False)
+            embs_list.append(out.detach().float().cpu())
+        return embs_list
+
+    try:
+        embs = _encode_all(use_cuda)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        print('CUDA OOM while encoding label embeddings; falling back to CPU...')
+        embs = _encode_all(False)
 
     if not device_override:
         model.to(device)
 
+    all_embs = torch.cat(embs, dim=0)
     if embs_file is not None:
         print(f'Writing label embeddings to {embs_file}...')
         print()
         folder_path = os.path.dirname(embs_file)
-        os.makedirs(folder_path, exist_ok=True)
-        np.save(embs_file, torch.cat(embs).to(device).cpu())
-    return torch.concatenate(embs).to(device)
+        if folder_path:
+            os.makedirs(folder_path, exist_ok=True)
+        np.save(embs_file, all_embs.numpy())
+    return all_embs.to(device)
 
 
 class WrappedImageNetDataset(Dataset):
