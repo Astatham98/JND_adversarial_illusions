@@ -82,16 +82,27 @@ class SDXLIPAdapterGenerator:
             torch_dtype=dtype,
             use_safetensors=True,
         )
-        self.pipe.load_ip_adapter(
-            ip_adapter_repo,
-            subfolder=ip_adapter_subfolder,
-            weight_name=ip_adapter_weight,
-        )
+        try:
+            # Skip loading the 3.7 GB CLIP image_encoder since we pass precomputed ip_adapter_image_embeds
+            self.pipe.load_ip_adapter(
+                ip_adapter_repo,
+                subfolder=ip_adapter_subfolder,
+                weight_name=ip_adapter_weight,
+                image_encoder_folder=None,
+            )
+        except TypeError:
+            self.pipe.load_ip_adapter(
+                ip_adapter_repo,
+                subfolder=ip_adapter_subfolder,
+                weight_name=ip_adapter_weight,
+            )
         self.pipe.set_ip_adapter_scale(ip_adapter_scale)
         if hasattr(self.pipe, "enable_vae_tiling"):
             self.pipe.enable_vae_tiling()
         elif hasattr(self.pipe, "vae") and hasattr(self.pipe.vae, "enable_tiling"):
             self.pipe.vae.enable_tiling()
+        if hasattr(self.pipe, "vae") and hasattr(self.pipe.vae, "enable_slicing"):
+            self.pipe.vae.enable_slicing()
         if cpu_offload:
             self.pipe.enable_model_cpu_offload()
         else:
