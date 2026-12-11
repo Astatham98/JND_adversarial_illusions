@@ -160,3 +160,102 @@ def test_load_query_config_perf_defaults():
     cfg = qa.load_query_config("imagenet", "imagebind")
     assert cfg["use_amp"] is True
     assert cfg["metrics_save_every"] == 500
+
+
+def test_resolve_amp_uses_fp16_on_turing_t4_and_bf16_on_ampere(monkeypatch):
+    qa = _import_query_attack_offline()
+
+    # Simulate Colab T4 (SM 7.5): PyTorch is_bf16_supported(including_emulation=True) is True,
+    # but hardware SM < 8 must select torch.float16 instead of software-emulated bfloat16.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (7, 5))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: bool(including_emulation),
+    )
+    enabled, dtype = qa._resolve_amp("cuda:0", use_amp=True)
+    assert enabled is True
+    assert dtype is torch.float16
+
+    # Simulate L4 / A100 / RTX 30xx+ (SM 8.9): native BF16 hardware must select torch.bfloat16.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (8, 9))
+    monkeypatch.setattr(
+        torch.cuda,
+        "is_bf16_supported",
+        lambda including_emulation=True: True,
+    )
+    enabled_ampere, dtype_ampere = qa._resolve_amp("cuda:0", use_amp=True)
+    assert enabled_ampere is True
+    assert dtype_ampere is torch.bfloat16
+
+    # Disabled AMP stays float32
+    enabled_off, dtype_off = qa._resolve_amp("cuda:0", use_amp=False)
+    assert enabled_off is False
+    assert dtype_off is torch.float32
+
+
+def test_optimize_model_for_attack_offloads_unused_towers_and_casts_active(monkeypatch):
+    qa = _import_query_attack_offline()
+
+    class FakeImageBindInner(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.modality_preprocessors = torch.nn.ModuleDict({
+                "vision": torch.nn.Linear(4, 4),
+                "audio": torch.nn.Linear(4, 4),
+                "text": torch.nn.Linear(4, 4),
+            })
+            self.modality_trunks = torch.nn.ModuleDict({
+                "vision": torch.nn.Linear(4, 4),
+                "audio": torch.nn.Linear(4, 4),
+                "text": torch.nn.Linear(4, 4),
+            })
+            self.modality_heads = torch.nn.ModuleDict({
+                "vision": torch.nn.Linear(4, 4),
+                "audio": torch.nn.Linear(4, 4),
+                "text": torch.nn.Linear(4, 4),
+            })
+            self.modality_postprocessors = torch.nn.ModuleDict({
+                "vision": torch.nn.Linear(4, 4),
+                "audio": torch.nn.Linear(4, 4),
+                "text": torch.nn.Linear(4, 4),
+            })
+
+    class FakeWrapper:
+        def __init__(self):
+            self.flag = "imagebind"
+            self.model = FakeImageBindInner()
+            self.seen_input_dtype = None
+
+        def forward(self, x, modality, normalize=True):
+            self.seen_input_dtype = x.dtype
+            return x.float()
+
+    wrapper = FakeWrapper()
+    # Force _resolve_amp to simulate bfloat16 on CPU without requiring CUDA hardware
+    monkeypatch.setattr(qa, "_resolve_amp", lambda device, use_amp: (True, torch.bfloat16))
+    qa._optimize_model_for_attack(wrapper, "vision", "cpu", use_amp=True)
+
+    assert wrapper.model.modality_preprocessors["vision"].weight.dtype == torch.bfloat16
+    assert wrapper.model.modality_trunks["vision"].weight.dtype == torch.bfloat16
+    assert wrapper.model.modality_heads["vision"].weight.dtype == torch.bfloat16
+    # Postprocessor stays FP32 to prevent FP16 norm overflow
+    assert wrapper.model.modality_postprocessors["vision"].weight.dtype == torch.float32
+    # Unused modalities stay on CPU in original FP32
+    assert wrapper.model.modality_trunks["audio"].weight.dtype == torch.float32
+    assert wrapper.model.modality_trunks["text"].weight.dtype == torch.float32
+    assert wrapper._attack_input_dtype == torch.bfloat16
+
+    # _forward_model automatically casts FP32 inputs to _attack_input_dtype
+    out = qa._forward_model(
+        wrapper,
+        torch.randn(2, 4, dtype=torch.float32),
+        "vision",
+        normalize=True,
+        amp_enabled=False,
+        amp_dtype=torch.bfloat16,
+    )
+    assert wrapper.seen_input_dtype == torch.bfloat16
+    assert out.shape == (2, 4)
+

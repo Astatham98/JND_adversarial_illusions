@@ -44,17 +44,28 @@ def get_embeddings(embs_file, labels, device, dataset_flag, model=None, batch_si
     use_cuda = (not device_override) and str(device).startswith('cuda') and torch.cuda.is_available()
     run_batch_size = min(batch_size, 64) if use_cuda else batch_size
 
+    def _has_native_bf16() -> bool:
+        try:
+            dev_idx = torch.device(device).index
+            if dev_idx is None:
+                dev_idx = torch.cuda.current_device()
+            if torch.cuda.get_device_capability(dev_idx)[0] < 8:
+                return False
+            return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+        except TypeError:
+            return True
+
     def _encode_all(run_on_cuda: bool):
         embs_list = []
         if run_on_cuda:
             model.to(device)
-            amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            amp_dtype = torch.bfloat16 if _has_native_bf16() else torch.float16
         else:
             model.cpu()
             amp_dtype = torch.float32
         for i in tqdm(range(int(np.ceil(len(labs) / run_batch_size)))):
             batch = labs[i * run_batch_size:(i + 1) * run_batch_size]
-            with torch.no_grad(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=run_on_cuda):
+            with torch.inference_mode(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=run_on_cuda):
                 out = model.forward(batch, 'text', normalize=False)
             embs_list.append(out.detach().float().cpu())
         return embs_list
