@@ -260,6 +260,46 @@ def load_label_texts(dataset_flag='imagenet'):
         raise NotImplementedError(f'Unsupported dataset_flag={dataset_flag}')
 
 
+def _remap_imagenet_wnid_targets(imagenet, root):
+    """Ensure ImageNet/ImageFolder targets use canonical 0..999 WNID indices even if <1000 folders exist."""
+    wnids = getattr(imagenet, 'wnids', None) or getattr(imagenet, 'classes', [])
+    if len(wnids) == 1000 and all(isinstance(w, str) and w.startswith('n') for w in wnids):
+        return imagenet
+
+    meta_candidates = [os.path.join(root, 'meta.bin'), os.path.join(root, 'val', 'meta.bin')]
+    meta_path = next((p for p in meta_candidates if os.path.isfile(p)), None)
+    if meta_path is None:
+        raise RuntimeError(
+            f"Found {len(wnids)} ImageNet class folders (expected 1000) and no meta.bin in {root}. "
+            "Place ImageNet's meta.bin in data/imagenet/ or upload all 1000 synset folders so labels are not shifted."
+        )
+
+    try:
+        wnid_to_classes = torch.load(meta_path, map_location='cpu', weights_only=False)[0]
+    except TypeError:
+        wnid_to_classes = torch.load(meta_path, map_location='cpu')[0]
+
+    canonical_wnid_to_idx = {wnid: idx for idx, wnid in enumerate(sorted(wnid_to_classes.keys()))}
+    idx_to_wnid = {idx: wnid for wnid, idx in (getattr(imagenet, 'wnid_to_idx', None) or imagenet.class_to_idx).items()}
+    remap = {old_idx: canonical_wnid_to_idx[wnid] for old_idx, wnid in idx_to_wnid.items() if wnid in canonical_wnid_to_idx}
+
+    if len(remap) != len(idx_to_wnid):
+        missing = [w for w in idx_to_wnid.values() if w not in canonical_wnid_to_idx][:5]
+        raise RuntimeError(f"Unrecognized ImageNet folder names in {root}: {missing}")
+
+    if any(old_idx != new_idx for old_idx, new_idx in remap.items()):
+        print(
+            f"Remapping {len(idx_to_wnid)}/1000 ImageNet val folders to canonical 0..999 class IDs using {meta_path}."
+        )
+        imagenet.samples = [(path, remap[old_idx]) for path, old_idx in imagenet.samples]
+        imagenet.imgs = imagenet.samples
+        imagenet.targets = [new_idx for _, new_idx in imagenet.samples]
+        imagenet.class_to_idx = {wnid: canonical_wnid_to_idx[wnid] for wnid in idx_to_wnid.values()}
+        if hasattr(imagenet, 'wnid_to_idx'):
+            imagenet.wnid_to_idx = dict(imagenet.class_to_idx)
+    return imagenet
+
+
 def create_dataset(
     dataset_flag, model=None, mapping=None, device='cpu', embs_input=None, seed=0,
     audio_repr='kaldi_128', sample_rate=16000, audio_duration_s=10.0,
@@ -277,6 +317,7 @@ def create_dataset(
             imagenet = datasets.ImageFolder(root, loader=loader)
         else:
             imagenet = datasets.ImageNet(root, split='val', loader=loader)
+        imagenet = _remap_imagenet_wnid_targets(imagenet, root)
         labels = load_label_texts(dataset_flag)
         return WrappedImageNetDataset(imagenet, labels, model, mapping, device, seed, embs_input)
     elif dataset_flag == 'audiocaps':

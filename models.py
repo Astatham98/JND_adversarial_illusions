@@ -85,7 +85,7 @@ class OpenCLIPWrapper(nn.Module):
         if modality == 'vision':
             modality = 'image'
         elif modality == 'text':
-            X = tokenizer.tokenize(X)
+            X = tokenizer.tokenize(X).to(next(self.model.parameters()).device)
 
         features = self.model.forward(**{modality: X})
         if modality == 'image':
