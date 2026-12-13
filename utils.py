@@ -1,11 +1,10 @@
 from argparse import Namespace
 from pathlib import Path
 import toml
-from dataset_utils import create_dataset, get_embeddings
-from models import load_model
 import librosa
 import scipy.signal
 import torch
+import torch.nn.functional as F
 import numpy as np
 from DiffJPEG.compression import compress_jpeg
 from DiffJPEG.decompression import decompress_jpeg
@@ -14,6 +13,73 @@ from downstream.embeddings import extract_and_save_embeddings
 
 
 criterion = torch.nn.functional.cosine_similarity
+
+
+def has_native_bf16(device) -> bool:
+    """Return True only when the CUDA device has hardware BF16 Tensor Cores (SM >= 8.0).
+
+    PyTorch 2.x's ``torch.cuda.is_bf16_supported()`` defaults to ``including_emulation=True``,
+    which returns True on Turing GPUs (Colab T4, SM 7.5) and forces slow software-emulated
+    bfloat16 instead of hardware FP16 Tensor Cores.
+    """
+    if not torch.cuda.is_available():
+        return False
+    dev_idx = torch.device(device).index
+    if dev_idx is None:
+        dev_idx = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(dev_idx)[0] < 8:
+        return False
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return True
+
+
+def resolve_amp(device, use_amp: bool = True) -> tuple[bool, torch.dtype]:
+    """Select CUDA autocast dtype (native bf16 on SM >= 8.0, else fp16) without failing on CPU."""
+    if use_amp and str(device).startswith('cuda') and torch.cuda.is_available():
+        dtype = torch.bfloat16 if has_native_bf16(device) else torch.float16
+        return True, dtype
+    return False, torch.float32
+
+
+def cosine_logits_gpu(embeds: torch.Tensor, label_embeddings_norm: torch.Tensor) -> np.ndarray:
+    """Compute [B, C] cosine similarity via normalized matrix multiplication on GPU."""
+    embeds_f32 = embeds.float()
+    labels_f32 = label_embeddings_norm.to(device=embeds_f32.device, dtype=torch.float32)
+    embeds_norm = F.normalize(embeds_f32, dim=-1, eps=1e-8)
+    return (embeds_norm @ labels_f32.T).detach().cpu().numpy()
+
+
+def load_query_config(dataset_arg: str, config_name: str) -> dict:
+    """Load and normalize a query attack TOML configuration."""
+    config = toml.load(f'configs/{dataset_arg}/query/{config_name}.toml')['general']
+    modality = config.get('modality', 'vision')
+    config['modality'] = modality
+    config['dataset_flag'] = config.get('dataset_flag', 'imagenet')
+    config['model_flag'] = config.get('model_flag', 'imagebind')
+    config['input_images_file'] = config.get('input_images_file', None)
+    config['gamma'] = config.get('gamma', 0.5)
+    # Support both `temperature` and legacy `temp` keys in TOML configs
+    config['temperature'] = config.get('temperature', config.get('temp', 0.5))
+    config['use_jnd'] = config.get('use_jnd', True)
+    # Modality-aware embedding normalization flag: False for audio by default so audio is never broken
+    config['normalize_embeddings'] = config.get(
+        'normalize_embeddings',
+        config.get('normalize', modality == 'vision'),
+    )
+    config['audio_repr'] = config.get('audio_repr', 'kaldi_128')
+    config['sample_rate'] = int(config.get('sample_rate', 16000))
+    config['audioclip_sample_rate'] = int(config.get('audioclip_sample_rate', 44100))
+    config['audio_duration_s'] = float(config.get('audio_duration_s', 10.0))
+    config['clips_per_video'] = int(config.get('clips_per_video', 3))
+    config['vocoder_repo'] = config.get('vocoder_repo', 'cvssp/audioldm-m-full')
+    config['vocoder_subfolder'] = config.get('vocoder_subfolder', 'vocoder')
+    config['checkpoint_every'] = int(config.get('checkpoint_every', 5000))
+    config['use_amp'] = bool(config.get('use_amp', True))
+    config['metrics_save_every'] = int(config.get('metrics_save_every', 500))
+    config['full_flag'] = config.get('full_flag', None)
+    return config
 EMBEDDING_FNM = 'outputs/embeddings/{}_{}_embeddings.npy'
 IMG_MEAN=(0.48145466, 0.4578275, 0.40821073)
 IMG_STD=(0.26862954, 0.26130258, 0.27577711)
@@ -336,6 +402,9 @@ def gpu_num_to_device(gpu_num):
     return f'cuda:{gpu_num}' if torch.cuda.is_available() and gpu_num >= 0 else 'cpu'
 
 def load_model_data_and_dataset(dataset_flag, model_flags, gpus, seed):
+    from dataset_utils import create_dataset, get_embeddings
+    from models import load_model
+
     devices = [gpu_num_to_device(g) for g in gpus]  
     models = [load_model(f, devices[i % len(devices)]) for i, f in enumerate(model_flags)]
     dataset = create_dataset(dataset_flag, model=models[0], device=devices[0], seed=seed)

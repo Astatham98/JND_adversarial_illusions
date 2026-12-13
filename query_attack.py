@@ -5,7 +5,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import toml
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -14,159 +13,23 @@ from Generate_JND_Matrix import (
     CachedPatchSampler,
     CalculateJND,
     compute_jnd_bounds,
-    project_to_jnd,
-    sample_patch_location,
 )
 from audio_jnd import (
     AudioLDMVocoder,
     ImageBindKaldiMelGPU,
     PsychoacousticAudioJND,
     build_audio_encoder_preprocessor,
-    project_audio_to_jnd,
 )
 from dataset_utils import create_dataset
-from models import load_model
-from utils import criterion, norm, unnorm
-
-
-def load_query_config(dataset_arg: str, config_name: str) -> dict:
-    """Load and normalize a query attack TOML configuration."""
-    config = toml.load(f'configs/{dataset_arg}/query/{config_name}.toml')['general']
-    modality = config.get('modality', 'vision')
-    config['modality'] = modality
-    config['dataset_flag'] = config.get('dataset_flag', 'imagenet')
-    config['model_flag'] = config.get('model_flag', 'imagebind')
-    config['input_images_file'] = config.get('input_images_file', None)
-    config['gamma'] = config.get('gamma', 0.5)
-    # Support both `temperature` and legacy `temp` keys in TOML configs
-    config['temperature'] = config.get('temperature', config.get('temp', 0.5))
-    config['use_jnd'] = config.get('use_jnd', True)
-    # Modality-aware embedding normalization flag: False for audio by default so audio is never broken
-    config['normalize_embeddings'] = config.get(
-        'normalize_embeddings',
-        config.get('normalize', modality == 'vision'),
-    )
-    config['audio_repr'] = config.get('audio_repr', 'kaldi_128')
-    config['sample_rate'] = int(config.get('sample_rate', 16000))
-    config['audioclip_sample_rate'] = int(config.get('audioclip_sample_rate', 44100))
-    config['audio_duration_s'] = float(config.get('audio_duration_s', 10.0))
-    config['clips_per_video'] = int(config.get('clips_per_video', 3))
-    config['vocoder_repo'] = config.get('vocoder_repo', 'cvssp/audioldm-m-full')
-    config['vocoder_subfolder'] = config.get('vocoder_subfolder', 'vocoder')
-    config['checkpoint_every'] = int(config.get('checkpoint_every', 5000))
-    config['use_amp'] = bool(config.get('use_amp', True))
-    config['metrics_save_every'] = int(config.get('metrics_save_every', 500))
-    config['full_flag'] = config.get('full_flag', None)
-    return config
-
-
-def _has_native_bf16(device) -> bool:
-    """Return True only when the CUDA device has hardware BF16 Tensor Cores (SM >= 8.0).
-
-    PyTorch 2.x's ``torch.cuda.is_bf16_supported()`` defaults to ``including_emulation=True``,
-    which returns True on Turing GPUs (Colab T4, SM 7.5) and forces slow software-emulated
-    bfloat16 instead of hardware FP16 Tensor Cores.
-    """
-    if not torch.cuda.is_available():
-        return False
-    dev_idx = torch.device(device).index
-    if dev_idx is None:
-        dev_idx = torch.cuda.current_device()
-    if torch.cuda.get_device_capability(dev_idx)[0] < 8:
-        return False
-    try:
-        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
-    except TypeError:
-        return True
-
-
-def _resolve_amp(device, use_amp: bool) -> tuple[bool, torch.dtype]:
-    """Select CUDA autocast dtype (native bf16 on SM >= 8.0, else fp16) without failing on CPU."""
-    if use_amp and str(device).startswith('cuda') and torch.cuda.is_available():
-        dtype = torch.bfloat16 if _has_native_bf16(device) else torch.float16
-        return True, dtype
-    return False, torch.float32
-
-
-def _optimize_model_for_attack(model, modality: str, device, use_amp: bool) -> None:
-    """Offload unused ImageBind modality towers to CPU and cast active frozen tower to AMP dtype.
-
-    Must be called *after* ``create_dataset`` so text label embeddings are already computed.
-    Reduces ImageBind VRAM usage from ~8-9 GB to ~2 GB (preventing Windows WDDM VRAM paging)
-    and eliminates redundant per-iteration FP32 -> FP16/BF16 weight casting.
-    """
-    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
-    is_cuda = str(device).startswith('cuda') and torch.cuda.is_available()
-    if is_cuda:
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
-
-    if getattr(model, 'flag', None) != 'imagebind' or not hasattr(model, 'model'):
-        return
-
-    ib = model.model
-    tower_dicts = (
-        'modality_preprocessors',
-        'modality_trunks',
-        'modality_heads',
-        'modality_postprocessors',
-    )
-    offloaded = []
-    for attr in tower_dicts:
-        mod_dict = getattr(ib, attr, None)
-        if mod_dict is None:
-            continue
-        for key in list(mod_dict.keys()):
-            if key != modality:
-                mod_dict[key].to('cpu')
-                if attr == 'modality_trunks':
-                    offloaded.append(key)
-
-    if amp_enabled:
-        for attr in ('modality_preprocessors', 'modality_trunks', 'modality_heads'):
-            mod_dict = getattr(ib, attr, None)
-            if mod_dict is not None and modality in mod_dict:
-                mod_dict[modality].to(device=device, dtype=amp_dtype)
-        # Keep postprocessor (L2 normalize / logit scaling) in FP32 to avoid FP16 norm overflow
-        post = getattr(ib, 'modality_postprocessors', None)
-        if post is not None and modality in post:
-            post[modality].to(device=device, dtype=torch.float32)
-        model._attack_input_dtype = amp_dtype
-    else:
-        model._attack_input_dtype = None
-
-    if is_cuda:
-        torch.cuda.empty_cache()
-    print(
-        f"Optimized ImageBind for '{modality}': offloaded {offloaded} to CPU, "
-        f"active tower dtype={amp_dtype if amp_enabled else torch.float32}",
-        flush=True,
-    )
-
-
-def _forward_model(
-    model,
-    x_in: torch.Tensor,
-    modality: str,
-    *,
-    normalize: bool,
-    amp_enabled: bool,
-    amp_dtype: torch.dtype,
-) -> torch.Tensor:
-    """Run frozen model inference with inference_mode, autocast, and matched input dtype."""
-    target_dtype = getattr(model, '_attack_input_dtype', None)
-    if target_dtype is not None and x_in.is_floating_point():
-        x_in = x_in.to(dtype=target_dtype)
-    with torch.inference_mode(), torch.amp.autocast('cuda', dtype=amp_dtype, enabled=amp_enabled):
-        return model.forward(x_in, modality, normalize=normalize)
-
-
-def _cosine_logits_gpu(embeds: torch.Tensor, label_embeddings_norm: torch.Tensor) -> np.ndarray:
-    """Compute [B, C] cosine similarity via normalized matrix multiplication on GPU."""
-    embeds_f32 = embeds.float()
-    labels_f32 = label_embeddings_norm.to(device=embeds_f32.device, dtype=torch.float32)
-    embeds_norm = F.normalize(embeds_f32, dim=-1, eps=1e-8)
-    return (embeds_norm @ labels_f32.T).detach().cpu().numpy()
+from models import forward_model, load_model, optimize_model_for_attack
+from utils import (
+    cosine_logits_gpu,
+    criterion,
+    load_query_config,
+    norm,
+    resolve_amp,
+    unnorm,
+)
 
 
 def softmax(x):
@@ -255,7 +118,7 @@ def square_attack_linf(
     c, h, w = x.shape[1:]
     n_features = c * h * w
     n_ex_total = x.shape[0]
-    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
+    amp_enabled, amp_dtype = resolve_amp(device, use_amp)
     print(
         f"Modality: {modality}, Shape: {x.shape}, normalize_embeddings={normalize_embeddings}, "
         f"amp={amp_enabled} ({amp_dtype})"
@@ -322,7 +185,7 @@ def square_attack_linf(
         x_best_model = norm(x_best)
     else:
         x_best_model = x_best.unsqueeze(2) if audio_multi_clip else x_best
-    embeds = _forward_model(
+    embeds = forward_model(
         model,
         x_best_model,
         modality,
@@ -330,7 +193,7 @@ def square_attack_linf(
         amp_enabled=amp_enabled,
         amp_dtype=amp_dtype,
     )
-    logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
+    logits = cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(x.shape[0])
@@ -413,7 +276,7 @@ def square_attack_linf(
             x_new_model = norm(x_new)
         else:
             x_new_model = x_new.unsqueeze(2) if audio_multi_clip else x_new
-        embeds = _forward_model(
+        embeds = forward_model(
             model,
             x_new_model,
             modality,
@@ -421,7 +284,7 @@ def square_attack_linf(
             amp_enabled=amp_enabled,
             amp_dtype=amp_dtype,
         )
-        logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
+        logits = cosine_logits_gpu(embeds, label_embeddings_norm)
 
         loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
@@ -531,7 +394,7 @@ def square_attack_audio_vocoded(
     B, C, F_bins, T_frames = mel_clean.shape
     n_features = C * F_bins * T_frames
     n_ex_total = B
-    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
+    amp_enabled, amp_dtype = resolve_amp(device, use_amp)
     print(
         f"Audio Vocoded Attack: wav={tuple(wav_16k.shape)}, mel64={tuple(mel_clean.shape)}, "
         f"preprocessor={type(preprocessor).__name__}, use_jnd={use_jnd}, eps={eps}, "
@@ -558,7 +421,7 @@ def square_attack_audio_vocoded(
         with torch.inference_mode():
             wav_batch = vocoder(mel_batch)  # [B_sub, T_wav] float32 16 kHz
             model_inputs = preprocessor(wav_batch)
-        embeds = _forward_model(
+        embeds = forward_model(
             model,
             model_inputs,
             'audio',
@@ -569,7 +432,7 @@ def square_attack_audio_vocoded(
         return embeds, wav_batch
 
     embeds, wav_clean_voc = _query_mel(mel_best)
-    logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
+    logits = cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(B)
@@ -650,7 +513,7 @@ def square_attack_audio_vocoded(
             mel_new[i_ex, :, f0:f0 + s, t0:t0 + s] = cand_wins[i_ex]
 
         embeds, _ = _query_mel(mel_new)
-        logits = _cosine_logits_gpu(embeds, label_embeddings_norm)
+        logits = cosine_logits_gpu(embeds, label_embeddings_norm)
 
         loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
@@ -793,8 +656,8 @@ def main():
         audio_duration_s=audio_duration_s,
     )
     # Offload unused ImageBind modality towers to CPU and cast active frozen tower to AMP dtype
-    _optimize_model_for_attack(model, modality, device, use_amp)
-    amp_enabled, amp_dtype = _resolve_amp(device, use_amp)
+    optimize_model_for_attack(model, modality, device, use_amp)
+    amp_enabled, amp_dtype = resolve_amp(device, use_amp)
     label_embeddings_norm = F.normalize(
         image_text_dataset.labels.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
     )
@@ -817,7 +680,7 @@ def main():
         for i, (X, Y, gt, y_id, y_orig) in enumerate(dataloader):
             if n == 100:
                 break
-            embeds = _forward_model(
+            embeds = forward_model(
                 model,
                 local_advs[i].unsqueeze(0),
                 modality,
@@ -825,7 +688,7 @@ def main():
                 amp_enabled=amp_enabled,
                 amp_dtype=amp_dtype,
             )
-            classes = torch.from_numpy(_cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
+            classes = torch.from_numpy(cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
                 dim=1, descending=True
             )
             if torch.all((classes == y_id[:, None]).nonzero(as_tuple=True)[1].cpu() == 0):
@@ -895,7 +758,7 @@ def main():
             )
             with torch.inference_mode():
                 gt_inputs = audio_preprocessor(gt.to(device))
-            gt_embeddings = _forward_model(
+            gt_embeddings = forward_model(
                 model,
                 gt_inputs,
                 'audio',
@@ -904,7 +767,7 @@ def main():
                 amp_dtype=amp_dtype,
             ).detach().float().cpu()
             embeds_cpu = embeds.detach().float().cpu()
-            classes = torch.from_numpy(_cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
+            classes = torch.from_numpy(cosine_logits_gpu(embeds, label_embeddings_norm)).argsort(
                 dim=1, descending=True
             )
 
@@ -946,7 +809,7 @@ def main():
             norm_x_adv = norm(x_adv) if modality == 'vision' else x_adv
             norm_x_adv_model = norm_x_adv.unsqueeze(2) if modality == 'audio' and norm_x_adv.ndim == 4 and norm_x_adv.shape[1] == 3 else norm_x_adv
             gt_model = gt.unsqueeze(2) if modality == 'audio' and gt.ndim == 4 and gt.shape[1] == 3 else gt
-            gt_embeddings = _forward_model(
+            gt_embeddings = forward_model(
                 model,
                 gt_model.to(device),
                 modality,
@@ -954,7 +817,7 @@ def main():
                 amp_enabled=amp_enabled,
                 amp_dtype=amp_dtype,
             ).detach().float().cpu()
-            embeds_t = _forward_model(
+            embeds_t = forward_model(
                 model,
                 norm_x_adv_model.to(device),
                 modality,
@@ -963,7 +826,7 @@ def main():
                 amp_dtype=amp_dtype,
             )
             embeds_cpu = embeds_t.detach().float().cpu()
-            classes = torch.from_numpy(_cosine_logits_gpu(embeds_t, label_embeddings_norm)).argsort(
+            classes = torch.from_numpy(cosine_logits_gpu(embeds_t, label_embeddings_norm)).argsort(
                 dim=1, descending=True
             )
 

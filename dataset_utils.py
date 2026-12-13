@@ -44,22 +44,13 @@ def get_embeddings(embs_file, labels, device, dataset_flag, model=None, batch_si
     use_cuda = (not device_override) and str(device).startswith('cuda') and torch.cuda.is_available()
     run_batch_size = min(batch_size, 64) if use_cuda else batch_size
 
-    def _has_native_bf16() -> bool:
-        try:
-            dev_idx = torch.device(device).index
-            if dev_idx is None:
-                dev_idx = torch.cuda.current_device()
-            if torch.cuda.get_device_capability(dev_idx)[0] < 8:
-                return False
-            return bool(torch.cuda.is_bf16_supported(including_emulation=False))
-        except TypeError:
-            return True
+    from utils import has_native_bf16
 
     def _encode_all(run_on_cuda: bool):
         embs_list = []
         if run_on_cuda:
             model.to(device)
-            amp_dtype = torch.bfloat16 if _has_native_bf16() else torch.float16
+            amp_dtype = torch.bfloat16 if has_native_bf16(device) else torch.float16
         else:
             model.cpu()
             amp_dtype = torch.float32
