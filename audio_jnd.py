@@ -21,7 +21,7 @@ Provides the audio-domain components for Stage 1 of JND-guided adversarial illus
 from __future__ import annotations
 
 import math
-from typing import Tuple
+from typing import Callable, Sequence, Tuple
 
 import librosa
 import numpy as np
@@ -381,6 +381,54 @@ class ImageBindKaldiMelGPU(nn.Module):
         fbanks = (fbanks - self.mean) / self.std
         return fbanks.reshape(B, self.clips_per_video, 1, self.num_mel_bins, self.target_length)
 
+    def dirty_clips_mask(self, total_samples: int, wav_starts: Tensor, wav_ends: Tensor) -> Tensor:
+        """Return a [B, clips_per_video] boolean mask of clips overlapping [wav_starts[i], wav_ends[i])."""
+        pts = self._clip_timepoints(total_samples)
+        clip_starts = torch.tensor([s for s, _ in pts], device=wav_starts.device, dtype=torch.long)
+        clip_ends = torch.tensor([e for _, e in pts], device=wav_starts.device, dtype=torch.long)
+        return (wav_starts[:, None] < clip_ends[None, :]) & (wav_ends[:, None] > clip_starts[None, :])
+
+    def encode_selected_clips(
+        self,
+        wav_batch: Tensor,
+        example_indices: Tensor,
+        clip_indices: Tensor,
+    ) -> Tensor:
+        """Extract normalized Kaldi 128-mel inputs [M, 1, 128, 204] only for selected (example, clip) pairs."""
+        if wav_batch.ndim == 1:
+            wav_batch = wav_batch.unsqueeze(0)
+        M = int(example_indices.numel())
+        if M == 0:
+            return wav_batch.new_empty((0, 1, self.num_mel_bins, self.target_length), dtype=torch.float32)
+
+        _, T_wav = wav_batch.shape
+        pts = self._clip_timepoints(T_wav)
+        target_clip_samples = int(round(self.clip_duration * self.sample_rate))
+
+        if all((e - s) == target_clip_samples for s, e in pts):
+            clip_starts = torch.tensor([s for s, _ in pts], device=wav_batch.device, dtype=torch.long)
+            selected_starts = clip_starts[clip_indices]
+            sample_offsets = torch.arange(target_clip_samples, device=wav_batch.device, dtype=torch.long)
+            selected_clips = wav_batch[
+                example_indices[:, None],
+                selected_starts[:, None] + sample_offsets[None, :],
+            ]
+        else:
+            # Handle short clips (< clip_duration) or boundary rounding identically to forward()
+            ex_list = example_indices.tolist()
+            cl_list = clip_indices.tolist()
+            clips = []
+            for ex_i, cl_i in zip(ex_list, cl_list):
+                s_idx, e_idx = pts[cl_i]
+                c = wav_batch[ex_i, s_idx:e_idx]
+                if c.shape[-1] < target_clip_samples:
+                    c = F.pad(c, (0, target_clip_samples - c.shape[-1]))
+                clips.append(c)
+            selected_clips = torch.stack(clips, dim=0)
+
+        fbanks = self.waveform_clip_to_fbank(selected_clips)  # [M, 1, 128, 204]
+        return (fbanks - self.mean) / self.std
+
 
 class AudioCLIPWaveformPreprocessorGPU(nn.Module):
     """GPU-native waveform resampler preparing 16 kHz vocoded audio for AudioCLIP (44.1 kHz).
@@ -446,6 +494,116 @@ def build_audio_encoder_preprocessor(
     raise NotImplementedError(f"Unsupported vocoded audio model_flag={model_flag!r}")
 
 
+def compute_hifigan_receptive_field_frames(
+    config,
+    *,
+    conv_pre_kernel: int = 7,
+    conv_post_kernel: int = 7,
+    safety_margin: int = 2,
+) -> Tuple[int, int]:
+    """Compute ``(hop_length, receptive_field_frames)`` for a HiFi-GAN vocoder config.
+
+    Returns a conservative upper bound on the one-sided receptive field (in mel frames) of a
+    purely local HiFi-GAN (``conv_pre`` + ``ConvTranspose1d`` upsamplers + dilated residual
+    blocks + ``conv_post``). Because ``SpeechT5HifiGan`` has no cross-time normalization, any
+    output sample further than ``receptive_field_frames`` from a mel edit or window boundary
+    is mathematically unaffected by it.
+    """
+    upsample_rates = list(config.upsample_rates)
+    upsample_kernel_sizes = list(config.upsample_kernel_sizes)
+    resblock_kernel_sizes = list(config.resblock_kernel_sizes)
+    resblock_dilation_sizes = list(config.resblock_dilation_sizes)
+
+    rf_frames = (int(conv_pre_kernel) - 1) / 2.0
+    cum_stride = 1
+    for rate, uk in zip(upsample_rates, upsample_kernel_sizes):
+        cum_stride *= int(rate)
+        rf_frames += (int(uk) + int(rate) - 2) / (2.0 * cum_stride)
+        max_res_samples = max(
+            sum(((int(rk) - 1) // 2) * (int(d) + 1) for d in dilations)
+            for rk, dilations in zip(resblock_kernel_sizes, resblock_dilation_sizes)
+        )
+        rf_frames += max_res_samples / float(cum_stride)
+
+    rf_frames += ((int(conv_post_kernel) - 1) / 2.0) / float(cum_stride)
+    return int(cum_stride), int(math.ceil(rf_frames)) + int(safety_margin)
+
+
+def vocode_mel_delta(
+    vocoder_fn: Callable[[Tensor], Tensor],
+    mel_new: Tensor,
+    wav_base: Tensor,
+    t0s: Tensor | Sequence[int],
+    patch_width: int,
+    *,
+    hop_length: int,
+    receptive_field_frames: int,
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Locally re-vocode only the receptive-field window around each example's mutated patch.
+
+    Given ``mel_new`` that differs from ``mel_base`` only on frames ``[t0_i, t0_i + patch_width)``,
+    feeds ``W = patch_width + 4 * rf`` frames into ``vocoder_fn`` so that the spliced interior
+    ``[aff_start_i, aff_start_i + patch_width + 2 * rf)`` has at least ``rf`` frames of true mel
+    context on each side (or aligns flush with the true spectrogram boundary ``0`` / ``T``).
+
+    Returns:
+        ``(wav_new, wav_starts, wav_ends)`` where ``[wav_starts[i], wav_ends[i])`` is the exact
+        sample interval updated in ``wav_new[i]``.
+    """
+    if mel_new.ndim == 4:
+        mel = mel_new.squeeze(1)
+    elif mel_new.ndim == 3:
+        mel = mel_new
+    else:
+        raise ValueError(f"Expected [B, 1, C, T] or [B, C, T], got {tuple(mel_new.shape)}")
+
+    _, F_bins, T = mel.shape
+    hop = int(hop_length)
+    rf = int(receptive_field_frames)
+    s = int(patch_width)
+    t0_t = torch.as_tensor(t0s, device=mel.device, dtype=torch.long)
+
+    win_len = s + 4 * rf
+    splice_len = s + 2 * rf
+
+    # Fall back to full vocoding if the local window covers the whole spectrogram or alignment differs
+    if wav_base.shape[-1] != T * hop or win_len >= T:
+        wav_new = vocoder_fn(mel)
+        if wav_new.ndim == 1:
+            wav_new = wav_new.unsqueeze(0)
+        aff_starts = (t0_t - rf).clamp(min=0)
+        aff_ends = (t0_t + s + rf).clamp(max=T)
+        wav_starts = (aff_starts * hop).clamp(max=wav_new.shape[-1])
+        wav_ends = (aff_ends * hop).clamp(max=wav_new.shape[-1])
+        return wav_new, wav_starts, wav_ends
+
+    win_starts = (t0_t - 2 * rf).clamp(0, T - win_len)
+    aff_starts = (t0_t - rf).clamp(0, T - splice_len)
+
+    w_offsets = torch.arange(win_len, device=mel.device, dtype=torch.long)
+    mel_idx = (win_starts[:, None] + w_offsets[None, :]).unsqueeze(1).expand(-1, F_bins, -1)
+    mel_win = torch.gather(mel, dim=2, index=mel_idx)  # [B, F_bins, win_len]
+
+    wav_win = vocoder_fn(mel_win)  # [B, win_len * hop]
+    if wav_win.ndim == 1:
+        wav_win = wav_win.unsqueeze(0)
+
+    splice_samples = splice_len * hop
+    s_offsets = torch.arange(splice_samples, device=mel.device, dtype=torch.long)
+    rel_starts = (aff_starts - win_starts) * hop
+    wav_patch = torch.gather(wav_win, dim=1, index=rel_starts[:, None] + s_offsets[None, :])
+
+    wav_starts = aff_starts * hop
+    wav_ends = wav_starts + splice_samples
+    wav_new = wav_base.clone()
+    wav_new.scatter_(
+        dim=1,
+        index=wav_starts[:, None] + s_offsets[None, :],
+        src=wav_patch.to(dtype=wav_new.dtype),
+    )
+    return wav_new, wav_starts, wav_ends
+
+
 class AudioLDMVocoder(nn.Module):
     """Wrapper around AudioLDM's pretrained SpeechT5HifiGan vocoder (16 kHz, 64 mel bins)."""
 
@@ -464,6 +622,22 @@ class AudioLDMVocoder(nn.Module):
         self.vocoder.to(device=device, dtype=dtype)
         self.dtype = dtype
 
+        conv_pre_k = (
+            int(self.vocoder.conv_pre.kernel_size[0])
+            if hasattr(self.vocoder, "conv_pre")
+            else 7
+        )
+        conv_post_k = (
+            int(self.vocoder.conv_post.kernel_size[0])
+            if hasattr(self.vocoder, "conv_post")
+            else 7
+        )
+        self.hop_length, self.receptive_field_frames = compute_hifigan_receptive_field_frames(
+            self.vocoder.config,
+            conv_pre_kernel=conv_pre_k,
+            conv_post_kernel=conv_post_k,
+        )
+
     @torch.no_grad()
     def forward(self, mel64_log: Tensor) -> Tensor:
         """Vocode [B, 1, 64, T] or [B, 64, T] AudioLDM log-mel spectrograms to [B, T_wav] 16 kHz float32."""
@@ -477,4 +651,25 @@ class AudioLDMVocoder(nn.Module):
         # SpeechT5HifiGan expects [B, T, 64]
         mel_t = mel.transpose(1, 2).to(dtype=self.dtype)
         wav = self.vocoder(mel_t).float()
+        if wav.ndim == 1:
+            wav = wav.unsqueeze(0)
         return wav
+
+    @torch.no_grad()
+    def vocode_delta(
+        self,
+        mel_new: Tensor,
+        wav_base: Tensor,
+        t0s: Tensor | Sequence[int],
+        patch_width: int,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """Locally re-vocode around each example's ``[t0, t0 + patch_width)`` patch and splice into ``wav_base``."""
+        return vocode_mel_delta(
+            self.forward,
+            mel_new,
+            wav_base,
+            t0s,
+            patch_width,
+            hop_length=self.hop_length,
+            receptive_field_frames=self.receptive_field_frames,
+        )

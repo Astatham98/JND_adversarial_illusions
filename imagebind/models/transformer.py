@@ -16,6 +16,7 @@ from typing import Callable, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.utils.checkpoint as checkpoint
 from timm.models.layers import DropPath, trunc_normal_
 
@@ -92,8 +93,46 @@ class Mlp(nn.Module):
 
 
 class MultiheadAttention(nn.MultiheadAttention):
+    use_sdpa: bool = True
+
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor):
-        return super().forward(x, x, x, need_weights=False, attn_mask=attn_mask)[0]
+        if (
+            not self.use_sdpa
+            or not hasattr(F, "scaled_dot_product_attention")
+            or not self._qkv_same_embed_dim
+            or self.in_proj_weight is None
+            or self.add_zero_attn
+            or self.batch_first
+            or x.ndim != 3
+        ):
+            return super().forward(x, x, x, need_weights=False, attn_mask=attn_mask)[0]
+
+        L, B, D = x.shape
+        head_dim = D // self.num_heads
+        qkv = F.linear(x, self.in_proj_weight, self.in_proj_bias)
+        qkv = qkv.reshape(L, B, 3, self.num_heads, head_dim)
+        q = qkv[:, :, 0].permute(1, 2, 0, 3)  # (B, H, L, head_dim)
+        k = qkv[:, :, 1].permute(1, 2, 0, 3)
+        v = qkv[:, :, 2].permute(1, 2, 0, 3)
+
+        if self.bias_k is not None and self.bias_v is not None:
+            bk = self.bias_k.to(dtype=k.dtype).view(1, self.num_heads, 1, head_dim).expand(B, -1, -1, -1)
+            bv = self.bias_v.to(dtype=v.dtype).view(1, self.num_heads, 1, head_dim).expand(B, -1, -1, -1)
+            k = torch.cat((k, bk), dim=2)
+            v = torch.cat((v, bv), dim=2)
+            if attn_mask is not None:
+                attn_mask = F.pad(attn_mask, (0, 1))
+
+        if attn_mask is not None:
+            mask_dtype = q.dtype if attn_mask.is_floating_point() else attn_mask.dtype
+            attn_mask = attn_mask.to(device=q.device, dtype=mask_dtype)
+
+        dropout_p = self.dropout if self.training else 0.0
+        attn_out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, dropout_p=dropout_p
+        )
+        attn_out = attn_out.permute(2, 0, 1, 3).reshape(L, B, D)
+        return self.out_proj(attn_out)
 
 
 class ViTAttention(Attention):

@@ -374,6 +374,8 @@ def square_attack_audio_vocoded(
     checkpoint_every=5000,
     use_amp=True,
     metrics_save_every=500,
+    use_delta_vocoding=True,
+    use_clip_cache=True,
 ):
     """JND-guided Square Attack in AudioLDM's 16 kHz 64-bin Slaney log-mel space.
 
@@ -382,10 +384,23 @@ def square_attack_audio_vocoded(
     native audio representation via ``audio_preprocessor`` (e.g. ImageBind's Kaldi
     128-mel clips or AudioCLIP's 44.1 kHz waveform), and queried against ``model``
     with ``normalize=normalize_embeddings``.
+
+    When ``use_delta_vocoding=True`` and ``vocoder`` supports ``vocode_delta``,
+    only the local receptive-field window around each mutated ``s x s`` patch is
+    re-vocoded and spliced into the cached ``wav_best``. When ``use_clip_cache=True``
+    with ImageBind + ``ImageBindKaldiMelGPU``, only the 1-2 clips overlapping the
+    modified waveform interval are re-encoded and merged into cached per-clip embeddings.
     """
     preprocessor = audio_preprocessor if audio_preprocessor is not None else kaldi_mel_gpu
     if preprocessor is None:
         raise ValueError("Either audio_preprocessor or kaldi_mel_gpu must be provided.")
+
+    delta_vocode_enabled = bool(use_delta_vocoding) and hasattr(vocoder, 'vocode_delta')
+    clip_cache_enabled = (
+        bool(use_clip_cache)
+        and isinstance(preprocessor, ImageBindKaldiMelGPU)
+        and getattr(model, 'flag', None) == 'imagebind'
+    )
 
     np.random.seed(0)
     early_break = False
@@ -398,7 +413,8 @@ def square_attack_audio_vocoded(
     print(
         f"Audio Vocoded Attack: wav={tuple(wav_16k.shape)}, mel64={tuple(mel_clean.shape)}, "
         f"preprocessor={type(preprocessor).__name__}, use_jnd={use_jnd}, eps={eps}, "
-        f"gamma={gamma}, normalize_embeddings={normalize_embeddings}, amp={amp_enabled} ({amp_dtype})"
+        f"gamma={gamma}, normalize_embeddings={normalize_embeddings}, amp={amp_enabled} ({amp_dtype}), "
+        f"delta_vocode={delta_vocode_enabled}, clip_cache={clip_cache_enabled}"
     )
 
     if use_jnd:
@@ -417,11 +433,25 @@ def square_attack_audio_vocoded(
         label_embeddings.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
     )
 
-    def _query_mel(mel_batch):
+    def _query_mel_full(mel_batch):
         with torch.inference_mode():
             wav_batch = vocoder(mel_batch)  # [B_sub, T_wav] float32 16 kHz
             model_inputs = preprocessor(wav_batch)
-        embeds = forward_model(
+        if clip_cache_enabled:
+            b_sub, n_clips = model_inputs.shape[:2]
+            flat_inputs = model_inputs.reshape(b_sub * n_clips, *model_inputs.shape[2:])
+            flat_embeds = forward_model(
+                model,
+                flat_inputs,
+                'audio',
+                normalize=normalize_embeddings,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+            )
+            clip_embeds = flat_embeds.reshape(b_sub, n_clips, -1)
+            embeds_mean = clip_embeds.mean(dim=1)
+            return embeds_mean, wav_batch, clip_embeds
+        embeds_out = forward_model(
             model,
             model_inputs,
             'audio',
@@ -429,9 +459,66 @@ def square_attack_audio_vocoded(
             amp_enabled=amp_enabled,
             amp_dtype=amp_dtype,
         )
-        return embeds, wav_batch
+        return embeds_out, wav_batch, None
 
-    embeds, wav_clean_voc = _query_mel(mel_best)
+    def _query_mel_step(mel_cand, wav_base_curr, clip_embeds_base_curr, t0s_step, patch_w):
+        with torch.inference_mode():
+            if delta_vocode_enabled:
+                wav_cand, wav_starts, wav_ends = vocoder.vocode_delta(
+                    mel_cand, wav_base_curr, t0s_step, patch_w
+                )
+            else:
+                wav_cand = vocoder(mel_cand)
+                if clip_cache_enabled and hasattr(vocoder, 'hop_length') and hasattr(vocoder, 'receptive_field_frames'):
+                    hop = int(vocoder.hop_length)
+                    rf = int(vocoder.receptive_field_frames)
+                    t0_t = torch.as_tensor(t0s_step, device=mel_cand.device, dtype=torch.long)
+                    wav_starts = ((t0_t - rf).clamp(min=0) * hop).clamp(max=wav_cand.shape[-1])
+                    wav_ends = ((t0_t + int(patch_w) + rf).clamp(max=T_frames) * hop).clamp(max=wav_cand.shape[-1])
+                else:
+                    wav_starts = torch.zeros(mel_cand.shape[0], device=mel_cand.device, dtype=torch.long)
+                    wav_ends = torch.full((mel_cand.shape[0],), wav_cand.shape[-1], device=mel_cand.device, dtype=torch.long)
+
+            if clip_cache_enabled:
+                dirty_mask = preprocessor.dirty_clips_mask(wav_cand.shape[-1], wav_starts, wav_ends)
+                dirty_ex_idx, dirty_clip_idx = dirty_mask.nonzero(as_tuple=True)
+                dirty_fbanks = (
+                    preprocessor.encode_selected_clips(wav_cand, dirty_ex_idx, dirty_clip_idx)
+                    if dirty_ex_idx.numel() > 0
+                    else None
+                )
+            else:
+                model_inputs = preprocessor(wav_cand)
+
+        if clip_cache_enabled:
+            if dirty_fbanks is not None:
+                dirty_embeds = forward_model(
+                    model,
+                    dirty_fbanks,
+                    'audio',
+                    normalize=normalize_embeddings,
+                    amp_enabled=amp_enabled,
+                    amp_dtype=amp_dtype,
+                )
+                clip_embeds_cand = clip_embeds_base_curr.clone()
+                clip_embeds_cand[dirty_ex_idx, dirty_clip_idx] = dirty_embeds.to(dtype=clip_embeds_cand.dtype)
+            else:
+                clip_embeds_cand = clip_embeds_base_curr
+            embeds_cand = clip_embeds_cand.mean(dim=1)
+            return embeds_cand, wav_cand, clip_embeds_cand
+
+        embeds_cand = forward_model(
+            model,
+            model_inputs,
+            'audio',
+            normalize=normalize_embeddings,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+        )
+        return embeds_cand, wav_cand, None
+
+    embeds, wav_clean_voc, clip_embeds_best = _query_mel_full(mel_best)
+    wav_best = wav_clean_voc.clone() if delta_vocode_enabled else None
     logits = cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
@@ -447,6 +534,9 @@ def square_attack_audio_vocoded(
         n_queries = ckpt['n_queries']
         start_iter = int(ckpt['i_iter']) + 1
         metrics = ckpt['metrics']
+        if delta_vocode_enabled or clip_cache_enabled:
+            _, wav_resumed, clip_embeds_best = _query_mel_full(mel_best)
+            wav_best = wav_resumed if delta_vocode_enabled else None
         print(f"Resumed audio chunk checkpoint from iter {start_iter}: {checkpoint_path}", flush=True)
 
     time_start = time.time()
@@ -456,6 +546,8 @@ def square_attack_audio_vocoded(
             break
         mel_curr = mel_clean[idx_to_fool]
         mel_best_curr = mel_best[idx_to_fool]
+        wav_best_curr = wav_best[idx_to_fool] if wav_best is not None else None
+        clip_embeds_best_curr = clip_embeds_best[idx_to_fool] if clip_embeds_best is not None else None
         y_curr = y[idx_to_fool]
         loss_min_curr = loss_min[idx_to_fool]
         margin_min_curr = margin_min[idx_to_fool]
@@ -512,7 +604,9 @@ def square_attack_audio_vocoded(
         for i_ex, (f0, t0) in enumerate(zip(f0s, t0s)):
             mel_new[i_ex, :, f0:f0 + s, t0:t0 + s] = cand_wins[i_ex]
 
-        embeds, _ = _query_mel(mel_new)
+        embeds, wav_new, clip_embeds_new = _query_mel_step(
+            mel_new, wav_best_curr, clip_embeds_best_curr, t0s, s
+        )
         logits = cosine_logits_gpu(embeds, label_embeddings_norm)
 
         loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
@@ -520,8 +614,14 @@ def square_attack_audio_vocoded(
         idx_improved = loss < loss_min_curr
         loss_min[idx_to_fool] = idx_improved * loss + ~idx_improved * loss_min_curr
         margin_min[idx_to_fool] = idx_improved * margin + ~idx_improved * margin_min_curr
-        idx_improved_t = torch.as_tensor(idx_improved, device=device, dtype=torch.bool).view(-1, 1, 1, 1)
-        mel_best[idx_to_fool] = torch.where(idx_improved_t, mel_new, mel_best_curr)
+        idx_improved_t = torch.as_tensor(idx_improved, device=device, dtype=torch.bool)
+        mel_best[idx_to_fool] = torch.where(idx_improved_t.view(-1, 1, 1, 1), mel_new, mel_best_curr)
+        if wav_best is not None:
+            wav_best[idx_to_fool] = torch.where(idx_improved_t.view(-1, 1), wav_new, wav_best_curr)
+        if clip_embeds_best is not None:
+            clip_embeds_best[idx_to_fool] = torch.where(
+                idx_improved_t.view(-1, 1, 1), clip_embeds_new, clip_embeds_best_curr
+            )
         n_queries[idx_to_fool] += 1
 
         acc = (margin_min > 0.0).sum() / n_ex_total
@@ -573,7 +673,7 @@ def square_attack_audio_vocoded(
             if early_break:
                 break
 
-    final_embeds, wav_adv_final = _query_mel(mel_best)
+    final_embeds, wav_adv_final, _ = _query_mel_full(mel_best)
     return n_queries, mel_clean, mel_best, wav_clean_voc, wav_adv_final, final_embeds
 
 

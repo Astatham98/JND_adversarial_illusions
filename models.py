@@ -46,7 +46,9 @@ def optimize_model_for_attack(model, modality: str, device, use_amp: bool = True
     is_cuda = str(device).startswith('cuda') and torch.cuda.is_available()
     if is_cuda:
         torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
+        # Avoid cuDNN re-benchmarking stalls and workspace VRAM spikes as active batch size
+        # n_curr shrinks (50 -> 49 -> ... -> 1) or delta-vocoding window lengths vary.
+        torch.backends.cudnn.benchmark = False
 
     if getattr(model, 'flag', None) != 'imagebind' or not hasattr(model, 'model'):
         return
