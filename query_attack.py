@@ -202,7 +202,7 @@ def square_attack_linf(
 
     # Resume mid-chunk if an in-progress checkpoint exists
     if checkpoint_path is not None and Path(checkpoint_path).is_file():
-        ckpt = torch.load(checkpoint_path, map_location=device)
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         x_best = ckpt['x_best'].to(device)
         loss_min = ckpt['loss_min']
         margin_min = ckpt['margin_min']
@@ -528,7 +528,7 @@ def square_attack_audio_vocoded(
     metrics = np.zeros([n_iters, 7])
 
     if checkpoint_path is not None and Path(checkpoint_path).is_file():
-        ckpt = torch.load(checkpoint_path, map_location=device)
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         mel_best = ckpt['mel_best'].to(device)
         loss_min = ckpt['loss_min']
         margin_min = ckpt['margin_min']
@@ -811,7 +811,7 @@ def main():
 
         if chunk_done_path.is_file():
             print(f"Skipping completed chunk {i} (loading {chunk_done_path})", flush=True)
-            saved = torch.load(chunk_done_path, map_location='cpu')
+            saved = torch.load(chunk_done_path, map_location='cpu', weights_only=False)
             X_advs.append(saved['x_adv'])
             X_inits.append(saved['x_init'])
             gts.append(saved['gt'])
