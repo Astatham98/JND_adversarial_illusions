@@ -517,8 +517,9 @@ def square_attack_audio_vocoded(
         )
         return embeds_cand, wav_cand, None
 
-    embeds, wav_clean_voc, clip_embeds_best = _query_mel_full(mel_best)
+    embeds, wav_clean_voc, clip_embeds_init = _query_mel_full(mel_best)
     wav_best = wav_clean_voc.clone() if delta_vocode_enabled else None
+    clip_embeds_best = clip_embeds_init.clone() if clip_embeds_init is not None else None
     logits = cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
@@ -535,8 +536,9 @@ def square_attack_audio_vocoded(
         start_iter = int(ckpt['i_iter']) + 1
         metrics = ckpt['metrics']
         if delta_vocode_enabled or clip_cache_enabled:
-            _, wav_resumed, clip_embeds_best = _query_mel_full(mel_best)
-            wav_best = wav_resumed if delta_vocode_enabled else None
+            _, wav_resumed, clip_embeds_resumed = _query_mel_full(mel_best)
+            wav_best = wav_resumed.clone() if delta_vocode_enabled else None
+            clip_embeds_best = clip_embeds_resumed.clone() if clip_embeds_resumed is not None else None
         print(f"Resumed audio chunk checkpoint from iter {start_iter}: {checkpoint_path}", flush=True)
 
     time_start = time.time()
