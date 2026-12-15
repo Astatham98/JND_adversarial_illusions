@@ -563,19 +563,23 @@ def vocode_mel_delta(
     s = int(patch_width)
     t0_t = torch.as_tensor(t0s, device=mel.device, dtype=torch.long)
 
+    tail_extra = int(wav_base.shape[-1]) - T * hop
     win_len = s + 4 * rf
     splice_len = s + 2 * rf
 
+    def _full_fallback() -> Tuple[Tensor, Tensor, Tensor]:
+        wav_full = vocoder_fn(mel)
+        if wav_full.ndim == 1:
+            wav_full = wav_full.unsqueeze(0)
+        aff_s = (t0_t - rf).clamp(min=0)
+        aff_e = (t0_t + s + rf).clamp(max=T)
+        w_starts = (aff_s * hop).clamp(max=wav_full.shape[-1])
+        w_ends = (aff_e * hop + max(0, tail_extra)).clamp(max=wav_full.shape[-1])
+        return wav_full, w_starts, w_ends
+
     # Fall back to full vocoding if the local window covers the whole spectrogram or alignment differs
-    if wav_base.shape[-1] != T * hop or win_len >= T:
-        wav_new = vocoder_fn(mel)
-        if wav_new.ndim == 1:
-            wav_new = wav_new.unsqueeze(0)
-        aff_starts = (t0_t - rf).clamp(min=0)
-        aff_ends = (t0_t + s + rf).clamp(max=T)
-        wav_starts = (aff_starts * hop).clamp(max=wav_new.shape[-1])
-        wav_ends = (aff_ends * hop).clamp(max=wav_new.shape[-1])
-        return wav_new, wav_starts, wav_ends
+    if not (0 <= tail_extra < hop) or win_len >= T:
+        return _full_fallback()
 
     win_starts = (t0_t - 2 * rf).clamp(0, T - win_len)
     aff_starts = (t0_t - rf).clamp(0, T - splice_len)
@@ -584,11 +588,13 @@ def vocode_mel_delta(
     mel_idx = (win_starts[:, None] + w_offsets[None, :]).unsqueeze(1).expand(-1, F_bins, -1)
     mel_win = torch.gather(mel, dim=2, index=mel_idx)  # [B, F_bins, win_len]
 
-    wav_win = vocoder_fn(mel_win)  # [B, win_len * hop]
+    wav_win = vocoder_fn(mel_win)  # [B, win_len * hop + tail_extra]
     if wav_win.ndim == 1:
         wav_win = wav_win.unsqueeze(0)
+    if wav_win.shape[-1] != win_len * hop + tail_extra:
+        return _full_fallback()
 
-    splice_samples = splice_len * hop
+    splice_samples = splice_len * hop + tail_extra
     s_offsets = torch.arange(splice_samples, device=mel.device, dtype=torch.long)
     rel_starts = (aff_starts - win_starts) * hop
     wav_patch = torch.gather(wav_win, dim=1, index=rel_starts[:, None] + s_offsets[None, :])

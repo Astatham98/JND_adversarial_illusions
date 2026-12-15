@@ -93,11 +93,20 @@ class Mlp(nn.Module):
 
 
 class MultiheadAttention(nn.MultiheadAttention):
-    use_sdpa: bool = True
+    # None = auto (enable SDPA on SM >= 8.0 GPUs with FlashAttention-2; keep cuBLAS MHA on T4 SM 7.5)
+    use_sdpa: Optional[bool] = None
+
+    def _should_use_sdpa(self, x: torch.Tensor) -> bool:
+        if self.use_sdpa is not None:
+            return bool(self.use_sdpa)
+        if not x.is_cuda:
+            return False
+        dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        return torch.cuda.get_device_capability(dev_idx)[0] >= 8
 
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor):
         if (
-            not self.use_sdpa
+            not self._should_use_sdpa(x)
             or not hasattr(F, "scaled_dot_product_attention")
             or not self._qkv_same_embed_dim
             or self.in_proj_weight is None

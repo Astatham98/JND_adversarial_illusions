@@ -413,8 +413,14 @@ def test_vocode_mel_delta_matches_full_local_conv_vocoder():
 
     with torch.no_grad():
         wav_full = voc(mel_new)
+        seen_lens = []
+
+        def _spy(m):
+            seen_lens.append(int(m.shape[-1]))
+            return voc(m)
+
         wav_delta, wav_starts, wav_ends = vocode_mel_delta(
-            voc,
+            _spy,
             mel_new,
             wav_base,
             t0s,
@@ -423,9 +429,53 @@ def test_vocode_mel_delta_matches_full_local_conv_vocoder():
             receptive_field_frames=voc.receptive_field_frames,
         )
 
+    assert seen_lens == [s + 4 * voc.receptive_field_frames]
     assert wav_delta.shape == wav_full.shape
     assert wav_starts.shape == (B,) and wav_ends.shape == (B,)
     assert float((wav_delta - wav_full).abs().max()) < 1e-5
+
+    # Also test ConvTranspose1d with odd (kernel - stride), e.g. stride=5, k=10, pad=2 -> L_out = 5*T + 1
+    # followed by stride=2, k=4, pad=1 -> L_out = 10*T + 2 (mirrors AudioLDM's +32 tail overhang).
+    class TailOverhangVocoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hop_length = 10
+            self.receptive_field_frames = 6
+            self.conv_pre = torch.nn.Conv1d(8, 8, kernel_size=5, padding=2)
+            self.up1 = torch.nn.ConvTranspose1d(8, 4, kernel_size=10, stride=5, padding=2)
+            self.up2 = torch.nn.ConvTranspose1d(4, 1, kernel_size=4, stride=2, padding=1)
+
+        def forward(self, mel):
+            if mel.ndim == 4:
+                mel = mel.squeeze(1)
+            h = torch.nn.functional.leaky_relu(self.conv_pre(mel), 0.1)
+            h = torch.nn.functional.leaky_relu(self.up1(h), 0.1)
+            return torch.tanh(self.up2(h)).squeeze(1)
+
+    voc_tail = TailOverhangVocoder().eval()
+    with torch.no_grad():
+        wav_base_t = voc_tail(mel_base)
+        assert wav_base_t.shape[-1] == T * voc_tail.hop_length + 2
+        wav_full_t = voc_tail(mel_new)
+        seen_tail = []
+
+        def _spy_tail(m):
+            seen_tail.append(int(m.shape[-1]))
+            return voc_tail(m)
+
+        wav_delta_t, _, _ = vocode_mel_delta(
+            _spy_tail,
+            mel_new,
+            wav_base_t,
+            t0s,
+            s,
+            hop_length=voc_tail.hop_length,
+            receptive_field_frames=voc_tail.receptive_field_frames,
+        )
+
+    assert seen_tail == [s + 4 * voc_tail.receptive_field_frames]
+    assert wav_delta_t.shape == wav_full_t.shape
+    assert float((wav_delta_t - wav_full_t).abs().max()) < 1e-5
 
 
 def test_imagebind_kaldi_mel_encode_selected_clips_matches_forward():
