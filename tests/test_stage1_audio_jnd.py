@@ -616,3 +616,67 @@ def test_square_attack_audio_vocoded_delta_and_clip_cache_matches_baseline(tmp_p
     # Clip cache must encode substantially fewer clips than the 5-clip baseline
     assert m_opt.clips_encoded < m_base.clips_encoded * 0.6
 
+
+def test_scaled_cross_entropy_and_negative_margin_threshold(tmp_path: Path):
+    from query_attack import dense_to_onehot, get_loss, square_attack_linf
+
+    # 1. Scaled cross_entropy must reject a step that worsens top-1 margin while lowering 498 background classes
+    y = dense_to_onehot(np.array([0]), n_cls=500)
+    logits_before = np.zeros((1, 500), dtype=np.float32)
+    logits_before[0, 0] = 0.20  # target
+    logits_before[0, 1] = 0.25  # top rival (margin = +0.05)
+
+    logits_worse = np.full((1, 500), -0.01, dtype=np.float32)
+    logits_worse[0, 0] = 0.20  # target unchanged
+    logits_worse[0, 1] = 0.35  # rival worsened (margin = +0.15)
+
+    ce_unscaled_before = get_loss(y, logits_before, targeted=True, loss_type="cross_entropy", logit_scale=1.0)[0]
+    ce_unscaled_worse = get_loss(y, logits_worse, targeted=True, loss_type="cross_entropy", logit_scale=1.0)[0]
+    assert ce_unscaled_worse < ce_unscaled_before  # illustrates why unscaled CE accepted margin regression
+
+    ce_scaled_before = get_loss(y, logits_before, targeted=True, loss_type="cross_entropy", logit_scale=50.0)[0]
+    ce_scaled_worse = get_loss(y, logits_worse, targeted=True, loss_type="cross_entropy", logit_scale=50.0)[0]
+    assert ce_scaled_worse > ce_scaled_before  # scaled CE rejects it
+
+    # Stable log-softmax must remain strictly monotonic even for very large gaps (no 1e-12 clipping plateau)
+    logits_far = np.zeros((1, 500), dtype=np.float32)
+    logits_far[0, 0] = -0.30
+    logits_far[0, 1] = 0.60
+    logits_slightly_closer = logits_far.copy()
+    logits_slightly_closer[0, 0] = -0.25
+    assert (
+        get_loss(y, logits_slightly_closer, targeted=True, loss_type="cross_entropy", logit_scale=50.0)[0]
+        < get_loss(y, logits_far, targeted=True, loss_type="cross_entropy", logit_scale=50.0)[0]
+    )
+
+    # 2. Negative margin_threshold keeps optimizing when initial margin is in (margin_threshold, 0]
+    class NearlyTiedModel:
+        def forward(self, imgs, modality, normalize=True):
+            # Returns unit vector with target dim slightly ahead (+0.001 margin) unless perturbed
+            b = imgs.shape[0]
+            out = torch.zeros((b, 2), dtype=torch.float32)
+            out[:, 0] = 0.7076 + 0.05 * imgs.mean(dim=(1, 2, 3))
+            out[:, 1] = 0.7066
+            return out
+
+    labels = torch.eye(2)
+    x = torch.zeros((1, 3, 16, 16))
+    y2 = dense_to_onehot(np.array([0]), n_cls=2)
+
+    nq_zero, _ = square_attack_linf(
+        NearlyTiedModel(), x, y2, eps=0.1, n_iters=5, p_init=0.1,
+        metrics_path=str(tmp_path / "m0.npy"), targeted=True, loss_type="cross_entropy",
+        modality="vision", device="cpu", label_embeddings=labels,
+        full_flag=False, use_amp=False, margin_threshold=0.0,
+    )
+    nq_neg, _ = square_attack_linf(
+        NearlyTiedModel(), x, y2, eps=0.1, n_iters=5, p_init=0.1,
+        metrics_path=str(tmp_path / "mn.npy"), targeted=True, loss_type="cross_entropy",
+        modality="vision", device="cpu", label_embeddings=labels,
+        full_flag=False, use_amp=False, margin_threshold=-0.01,
+    )
+    # With threshold=0.0 it stops immediately (1 query); with threshold=-0.01 it keeps querying
+    assert nq_zero[0] == 1
+    assert nq_neg[0] > 1
+
+

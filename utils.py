@@ -79,6 +79,8 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     config['use_amp'] = bool(config.get('use_amp', True))
     config['metrics_save_every'] = int(config.get('metrics_save_every', 500))
     config['full_flag'] = config.get('full_flag', None)
+    config['logit_scale'] = float(config.get('logit_scale', 50.0))
+    config['margin_threshold'] = float(config.get('margin_threshold', -0.005))
     return config
 EMBEDDING_FNM = 'outputs/embeddings/{}_{}_embeddings.npy'
 IMG_MEAN=(0.48145466, 0.4578275, 0.40821073)

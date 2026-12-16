@@ -37,8 +37,10 @@ def softmax(x):
     return e_x / e_x.sum(axis=1, keepdims=True)
 
 
-def get_loss(y, logits, targeted=False, loss_type='margin_loss'):
-    """Implements the margin loss (difference between the correct and 2nd best class)."""
+def get_loss(y, logits, targeted=False, loss_type='margin_loss', logit_scale=1.0):
+    """Implements the margin loss (difference between the correct and 2nd best class)
+    or temperature-scaled cross-entropy loss (via numerically stable log-softmax).
+    """
     if loss_type == 'margin_loss':
         preds_correct_class = (logits * y).sum(1, keepdims=True)
         diff = preds_correct_class - logits  # difference between the correct class and all other classes
@@ -46,8 +48,10 @@ def get_loss(y, logits, targeted=False, loss_type='margin_loss'):
         margin = diff.min(1, keepdims=True)
         loss = margin * -1 if targeted else margin
     elif loss_type == 'cross_entropy':
-        probs = softmax(logits)
-        loss = -np.log(np.clip(probs[y], 1e-12, 1.0))
+        scaled = logits * float(logit_scale)
+        shifted = scaled - np.max(scaled, axis=1, keepdims=True)
+        log_probs = shifted - np.log(np.sum(np.exp(shifted), axis=1, keepdims=True))
+        loss = -log_probs[y]
         loss = loss * -1 if not targeted else loss
     return loss.flatten()
 
@@ -110,6 +114,8 @@ def square_attack_linf(
     checkpoint_every=5000,
     use_amp=True,
     metrics_save_every=500,
+    logit_scale=50.0,
+    margin_threshold=-0.005,
 ):
     """The Linf square attack (vision and legacy Kaldi-128 audio)."""
     np.random.seed(0)  # important to leave it here as well
@@ -121,7 +127,7 @@ def square_attack_linf(
     amp_enabled, amp_dtype = resolve_amp(device, use_amp)
     print(
         f"Modality: {modality}, Shape: {x.shape}, normalize_embeddings={normalize_embeddings}, "
-        f"amp={amp_enabled} ({amp_dtype})"
+        f"amp={amp_enabled} ({amp_dtype}), logit_scale={logit_scale}, margin_threshold={margin_threshold}"
     )
 
     audio_multi_clip = False
@@ -194,7 +200,7 @@ def square_attack_linf(
         amp_dtype=amp_dtype,
     )
     logits = cosine_logits_gpu(embeds, label_embeddings_norm)
-    loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
+    loss_min = get_loss(y, logits, targeted, loss_type=loss_type, logit_scale=logit_scale)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(x.shape[0])
     start_iter = 0
@@ -204,16 +210,26 @@ def square_attack_linf(
     if checkpoint_path is not None and Path(checkpoint_path).is_file():
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         x_best = ckpt['x_best'].to(device)
-        loss_min = ckpt['loss_min']
-        margin_min = ckpt['margin_min']
         n_queries = ckpt['n_queries']
         start_iter = int(ckpt['i_iter']) + 1
         metrics = ckpt['metrics']
+        x_best_resumed = norm(x_best) if modality == 'vision' else (x_best.unsqueeze(2) if audio_multi_clip else x_best)
+        embeds_resumed = forward_model(
+            model,
+            x_best_resumed,
+            modality,
+            normalize=normalize_embeddings,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+        )
+        logits_resumed = cosine_logits_gpu(embeds_resumed, label_embeddings_norm)
+        loss_min = get_loss(y, logits_resumed, targeted, loss_type=loss_type, logit_scale=logit_scale)
+        margin_min = get_loss(y, logits_resumed, targeted, loss_type='margin_loss')
         print(f"Resumed chunk checkpoint from iter {start_iter}: {checkpoint_path}", flush=True)
 
     time_start = time.time()
     for i_iter in range(start_iter, n_iters - 1):
-        idx_to_fool = np.ones(x.shape[0], dtype=bool) if full_flag else (margin_min > 0)
+        idx_to_fool = np.ones(x.shape[0], dtype=bool) if full_flag else (margin_min > margin_threshold)
         if not np.any(idx_to_fool):
             break
         x_curr, x_best_curr, y_curr = x[idx_to_fool], x_best[idx_to_fool], y[idx_to_fool]
@@ -286,7 +302,7 @@ def square_attack_linf(
         )
         logits = cosine_logits_gpu(embeds, label_embeddings_norm)
 
-        loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
+        loss = get_loss(y_curr, logits, targeted, loss_type=loss_type, logit_scale=logit_scale)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
         idx_improved = loss < loss_min_curr
         loss_min[idx_to_fool] = idx_improved * loss + ~idx_improved * loss_min_curr
@@ -296,9 +312,9 @@ def square_attack_linf(
         )
         x_best[idx_to_fool] = torch.where(idx_improved_t, x_new, x_best_curr)
         n_queries[idx_to_fool] += 1
-        acc = (margin_min > 0.0).sum() / n_ex_total
-        acc_corr = (margin_min > 0.0).mean()
-        solved = margin_min <= 0
+        acc = (margin_min > margin_threshold).sum() / n_ex_total
+        acc_corr = (margin_min > margin_threshold).mean()
+        solved = margin_min <= margin_threshold
         mean_nq = np.mean(n_queries)
         mean_nq_ae = np.mean(n_queries[solved]) if np.any(solved) else np.nan
         median_nq_ae = np.median(n_queries[solved]) if np.any(solved) else np.nan
@@ -376,6 +392,8 @@ def square_attack_audio_vocoded(
     metrics_save_every=500,
     use_delta_vocoding=True,
     use_clip_cache=True,
+    logit_scale=50.0,
+    margin_threshold=-0.005,
 ):
     """JND-guided Square Attack in AudioLDM's 16 kHz 64-bin Slaney log-mel space.
 
@@ -414,7 +432,8 @@ def square_attack_audio_vocoded(
         f"Audio Vocoded Attack: wav={tuple(wav_16k.shape)}, mel64={tuple(mel_clean.shape)}, "
         f"preprocessor={type(preprocessor).__name__}, use_jnd={use_jnd}, eps={eps}, "
         f"gamma={gamma}, normalize_embeddings={normalize_embeddings}, amp={amp_enabled} ({amp_dtype}), "
-        f"delta_vocode={delta_vocode_enabled}, clip_cache={clip_cache_enabled}"
+        f"delta_vocode={delta_vocode_enabled}, clip_cache={clip_cache_enabled}, "
+        f"logit_scale={logit_scale}, margin_threshold={margin_threshold}"
     )
 
     if use_jnd:
@@ -521,7 +540,7 @@ def square_attack_audio_vocoded(
     wav_best = wav_clean_voc.clone() if delta_vocode_enabled else None
     clip_embeds_best = clip_embeds_init.clone() if clip_embeds_init is not None else None
     logits = cosine_logits_gpu(embeds, label_embeddings_norm)
-    loss_min = get_loss(y, logits, targeted, loss_type=loss_type)
+    loss_min = get_loss(y, logits, targeted, loss_type=loss_type, logit_scale=logit_scale)
     margin_min = get_loss(y, logits, targeted, loss_type='margin_loss')
     n_queries = np.ones(B)
     start_iter = 0
@@ -530,20 +549,22 @@ def square_attack_audio_vocoded(
     if checkpoint_path is not None and Path(checkpoint_path).is_file():
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         mel_best = ckpt['mel_best'].to(device)
-        loss_min = ckpt['loss_min']
-        margin_min = ckpt['margin_min']
         n_queries = ckpt['n_queries']
         start_iter = int(ckpt['i_iter']) + 1
         metrics = ckpt['metrics']
-        if delta_vocode_enabled or clip_cache_enabled:
-            _, wav_resumed, clip_embeds_resumed = _query_mel_full(mel_best)
-            wav_best = wav_resumed.clone() if delta_vocode_enabled else None
+        embeds_resumed, wav_resumed, clip_embeds_resumed = _query_mel_full(mel_best)
+        if delta_vocode_enabled:
+            wav_best = wav_resumed.clone()
+        if clip_cache_enabled:
             clip_embeds_best = clip_embeds_resumed.clone() if clip_embeds_resumed is not None else None
+        logits_resumed = cosine_logits_gpu(embeds_resumed, label_embeddings_norm)
+        loss_min = get_loss(y, logits_resumed, targeted, loss_type=loss_type, logit_scale=logit_scale)
+        margin_min = get_loss(y, logits_resumed, targeted, loss_type='margin_loss')
         print(f"Resumed audio chunk checkpoint from iter {start_iter}: {checkpoint_path}", flush=True)
 
     time_start = time.time()
     for i_iter in range(start_iter, n_iters - 1):
-        idx_to_fool = margin_min > 0
+        idx_to_fool = margin_min > margin_threshold
         if not np.any(idx_to_fool):
             break
         mel_curr = mel_clean[idx_to_fool]
@@ -611,7 +632,7 @@ def square_attack_audio_vocoded(
         )
         logits = cosine_logits_gpu(embeds, label_embeddings_norm)
 
-        loss = get_loss(y_curr, logits, targeted, loss_type=loss_type)
+        loss = get_loss(y_curr, logits, targeted, loss_type=loss_type, logit_scale=logit_scale)
         margin = get_loss(y_curr, logits, targeted, loss_type='margin_loss')
         idx_improved = loss < loss_min_curr
         loss_min[idx_to_fool] = idx_improved * loss + ~idx_improved * loss_min_curr
@@ -626,9 +647,9 @@ def square_attack_audio_vocoded(
             )
         n_queries[idx_to_fool] += 1
 
-        acc = (margin_min > 0.0).sum() / n_ex_total
-        acc_corr = (margin_min > 0.0).mean()
-        solved = margin_min <= 0
+        acc = (margin_min > margin_threshold).sum() / n_ex_total
+        acc_corr = (margin_min > margin_threshold).mean()
+        solved = margin_min <= margin_threshold
         mean_nq = np.mean(n_queries)
         mean_nq_ae = np.mean(n_queries[solved]) if np.any(solved) else np.nan
         median_nq_ae = np.median(n_queries[solved]) if np.any(solved) else np.nan
@@ -707,6 +728,8 @@ def main():
     checkpoint_every = config['checkpoint_every']
     use_amp = config['use_amp']
     metrics_save_every = config['metrics_save_every']
+    logit_scale = config['logit_scale']
+    margin_threshold = config['margin_threshold']
 
     device = f"cuda:{gpu_num}" if torch.cuda.is_available() else "cpu"
     if modality != 'audio':
@@ -857,6 +880,8 @@ def main():
                 checkpoint_every=checkpoint_every,
                 use_amp=use_amp,
                 metrics_save_every=metrics_save_every,
+                logit_scale=logit_scale,
+                margin_threshold=margin_threshold,
             )
             with torch.inference_mode():
                 gt_inputs = audio_preprocessor(gt.to(device))
@@ -907,6 +932,8 @@ def main():
                 checkpoint_every=checkpoint_every,
                 use_amp=use_amp,
                 metrics_save_every=metrics_save_every,
+                logit_scale=logit_scale,
+                margin_threshold=margin_threshold,
             )
             norm_x_adv = norm(x_adv) if modality == 'vision' else x_adv
             norm_x_adv_model = norm_x_adv.unsqueeze(2) if modality == 'audio' and norm_x_adv.ndim == 4 and norm_x_adv.shape[1] == 3 else norm_x_adv
