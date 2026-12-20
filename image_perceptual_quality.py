@@ -67,13 +67,9 @@ def evaluate_images(output_path, metrics, advs_path="x_advs.npy", device=None):
 
 if __name__ == "__main__":
     default_paths = [
-        "outputs/imagenet/query/audioclip-temp-2_0",
-        "outputs/imagenet/query/audioclip-temp-1_0",
-        "outputs/imagenet/query/audioclip-temp-0_7",
-        "outputs/imagenet/query/audioclip-temp-0_5",
-        "outputs/imagenet/query/audioclip-temp-0_4",
-        "outputs/imagenet/query/audioclip-temp-0_3",
-        "outputs/imagenet/query/audioclip-temp-0_1",
+        "outputs/imagenet/query/audioclip-speedup",
+        "outputs/imagenet/query/audioclip-no-jnd",
+        "outputs/imagenet/query/imagebind",
     ]
 
     parser = argparse.ArgumentParser(description="Evaluate image perceptual quality metrics.")

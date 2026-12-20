@@ -8,6 +8,7 @@ import torch
 
 from audio_perceptual_quality import (
     LN_TO_DB_AMPLITUDE,
+    _load_cdpam_model,
     compute_estoi_batch,
     evaluate_audio_dir,
     mel_lsd_db,
@@ -133,6 +134,37 @@ def test_audio_perceptual_quality_estoi(tmp_path: Path, monkeypatch):
     assert np.allclose(calls[0][1], small_pert[0].numpy())
     assert calls[0][2] == sr
     assert calls[0][3] is True
+
+
+def test_load_cdpam_model_passes_weights_only_false_and_restores_torch_load(monkeypatch):
+    import sys
+    import types
+
+    load_kwargs = []
+    orig_load = torch.load
+
+    def fake_torch_load(path, *args, **kwargs):
+        load_kwargs.append((path, dict(kwargs)))
+        return {"state": {}}
+
+    monkeypatch.setattr(torch, "load", fake_torch_load)
+
+    fake_cdpam = types.ModuleType("cdpam")
+
+    class FakeCDPAM:
+        def __init__(self, dev="cpu"):
+            self.dev = dev
+            self.loaded = torch.load("dummy.pth", map_location="cpu")
+
+    fake_cdpam.CDPAM = FakeCDPAM
+    monkeypatch.setitem(sys.modules, "cdpam", fake_cdpam)
+
+    model = _load_cdpam_model("cpu")
+    assert isinstance(model, FakeCDPAM)
+    assert model.dev == "cpu"
+    assert load_kwargs == [("dummy.pth", {"map_location": "cpu", "weights_only": False})]
+    assert torch.load is fake_torch_load
+    assert orig_load is not None
 
 
 def test_eval_downstream_cosine_and_cached_gemini_judge(tmp_path: Path):

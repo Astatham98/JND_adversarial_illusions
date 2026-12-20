@@ -81,6 +81,7 @@ def load_query_config(dataset_arg: str, config_name: str) -> dict:
     config['full_flag'] = config.get('full_flag', None)
     config['logit_scale'] = float(config.get('logit_scale', 50.0))
     config['margin_threshold'] = float(config.get('margin_threshold', -0.005))
+    config['audio_init_strategy'] = str(config.get('audio_init_strategy', 'none'))
     return config
 EMBEDDING_FNM = 'outputs/embeddings/{}_{}_embeddings.npy'
 IMG_MEAN=(0.48145466, 0.4578275, 0.40821073)

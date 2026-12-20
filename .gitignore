@@ -12,3 +12,13 @@ data/*
 BindDiffusion/image_generation.py
 PandaGPT/code/text_generation_demo.ipynb
 PandaGPT/code/text_generation.py
+output/*
+downloaded_outputs/*
+.vscode/
+image/
+pyrefly.toml
+outputs/
+evaluate_alex.py
+PandaGPT
+generate_plots.py
+experiment_results.md

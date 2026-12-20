@@ -394,6 +394,7 @@ def square_attack_audio_vocoded(
     use_clip_cache=True,
     logit_scale=50.0,
     margin_threshold=-0.005,
+    init_strategy='none',
 ):
     """JND-guided Square Attack in AudioLDM's 16 kHz 64-bin Slaney log-mel space.
 
@@ -446,7 +447,40 @@ def square_attack_audio_vocoded(
 
     mel_lower_all = mel_clean - eps_map
     mel_upper_all = mel_clean + eps_map
-    mel_best = mel_clean.clone()
+
+    if init_strategy == 'none':
+        init_delta = torch.zeros_like(mel_clean)
+    elif init_strategy == 'stripes':
+        # Original Square Attack vertical signed stripes across all mel bins per time frame
+        stripe_signs = torch.tensor(
+            np.random.choice([-eps, eps], size=[B, C, 1, T_frames]),
+            device=mel_clean.device,
+            dtype=mel_clean.dtype,
+        )
+        init_delta = stripe_signs.expand_as(mel_clean)
+    elif init_strategy == 'square':
+        # Same 16x16 random +/-eps block initialization used in vision square_attack_linf
+        init_delta = torch.zeros_like(mel_clean)
+        block_h = min(16, F_bins)
+        block_w = min(16, T_frames)
+        h0 = np.random.randint(0, F_bins - block_h + 1)
+        w0 = np.random.randint(0, T_frames - block_w + 1)
+        target = init_delta[:, :, h0:h0 + block_h, w0:w0 + block_w]
+        sign = torch.where(
+            torch.rand_like(target) < 0.5,
+            torch.tensor(-eps, device=mel_clean.device, dtype=mel_clean.dtype),
+            torch.tensor(eps, device=mel_clean.device, dtype=mel_clean.dtype),
+        )
+        init_delta[:, :, h0:h0 + block_h, w0:w0 + block_w] = sign
+    else:
+        raise ValueError(f"Unknown audio init_strategy={init_strategy!r}; expected 'none', 'square', or 'stripes'")
+
+    mel_best = torch.clamp(mel_clean + init_delta, min=mel_lower_all, max=mel_upper_all)
+    if init_strategy != 'none':
+        print(
+            f"Audio init_strategy={init_strategy}, max|init_delta|={(mel_best - mel_clean).abs().max().item():.4f}",
+            flush=True,
+        )
 
     label_embeddings_norm = F.normalize(
         label_embeddings.to(device=device, dtype=torch.float32), dim=-1, eps=1e-8
@@ -536,8 +570,13 @@ def square_attack_audio_vocoded(
         )
         return embeds_cand, wav_cand, None
 
-    embeds, wav_clean_voc, clip_embeds_init = _query_mel_full(mel_best)
-    wav_best = wav_clean_voc.clone() if delta_vocode_enabled else None
+    embeds, wav_init_voc, clip_embeds_init = _query_mel_full(mel_best)
+    if init_strategy == 'none':
+        wav_clean_voc = wav_init_voc
+    else:
+        with torch.inference_mode():
+            wav_clean_voc = vocoder(mel_clean)
+    wav_best = wav_init_voc.clone() if delta_vocode_enabled else None
     clip_embeds_best = clip_embeds_init.clone() if clip_embeds_init is not None else None
     logits = cosine_logits_gpu(embeds, label_embeddings_norm)
     loss_min = get_loss(y, logits, targeted, loss_type=loss_type, logit_scale=logit_scale)
@@ -730,6 +769,7 @@ def main():
     metrics_save_every = config['metrics_save_every']
     logit_scale = config['logit_scale']
     margin_threshold = config['margin_threshold']
+    audio_init_strategy = config['audio_init_strategy']
 
     device = f"cuda:{gpu_num}" if torch.cuda.is_available() else "cpu"
     if modality != 'audio':
@@ -882,6 +922,7 @@ def main():
                 metrics_save_every=metrics_save_every,
                 logit_scale=logit_scale,
                 margin_threshold=margin_threshold,
+                init_strategy=audio_init_strategy,
             )
             with torch.inference_mode():
                 gt_inputs = audio_preprocessor(gt.to(device))
@@ -934,6 +975,7 @@ def main():
                 metrics_save_every=metrics_save_every,
                 logit_scale=logit_scale,
                 margin_threshold=margin_threshold,
+                init_strategy=audio_init_strategy,
             )
             norm_x_adv = norm(x_adv) if modality == 'vision' else x_adv
             norm_x_adv_model = norm_x_adv.unsqueeze(2) if modality == 'audio' and norm_x_adv.ndim == 4 and norm_x_adv.shape[1] == 3 else norm_x_adv
