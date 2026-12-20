@@ -222,6 +222,27 @@ def compute_estoi_batch(
     return torch.tensor(scores, dtype=torch.float32)
 
 
+def _load_cdpam_model(device: str):
+    """Instantiate ``cdpam.CDPAM`` compatibly with PyTorch >= 2.6 (``weights_only`` default)."""
+    import cdpam
+
+    orig_torch_load = torch.load
+
+    def _torch_load_compat(*args, **kwargs):
+        if "weights_only" not in kwargs:
+            try:
+                return orig_torch_load(*args, weights_only=False, **kwargs)
+            except TypeError:
+                return orig_torch_load(*args, **kwargs)
+        return orig_torch_load(*args, **kwargs)
+
+    torch.load = _torch_load_compat
+    try:
+        return cdpam.CDPAM(dev=device)
+    finally:
+        torch.load = orig_torch_load
+
+
 def compute_cdpam_batch(
     wav_test: Tensor,
     wav_ref: Tensor,
@@ -230,10 +251,9 @@ def compute_cdpam_batch(
     device: str = "cpu",
 ) -> Tensor:
     """Compute per-clip CDPAM perceptual audio distance (lower is more imperceptible)."""
-    import cdpam
     import torchaudio
 
-    loss_fn = cdpam.CDPAM(dev=device)
+    loss_fn = _load_cdpam_model(device=device)
     t = wav_test.float()
     r = wav_ref.float()
     if t.ndim == 1:

@@ -205,3 +205,35 @@ def test_extract_and_save_embeddings_vocoded_audio_skips_mels_and_supports_audio
         )
 
 
+def test_extract_and_save_embeddings_unnorm_vision(tmp_path: Path):
+    import numpy as np
+    from downstream.embeddings import _CLIP_IMG_MEAN, _CLIP_IMG_STD, extract_and_save_embeddings
+
+    seen = []
+
+    class CaptureEncoder(torch.nn.Module):
+        def forward(self, X, modality, normalize=True):
+            seen.append(X.detach().cpu())
+            return F.normalize(X.reshape(X.shape[0], -1)[:, :8], dim=-1)
+
+    raw_01 = torch.rand(2, 3, 4, 4)
+    mean = torch.tensor(_CLIP_IMG_MEAN).view(1, 3, 1, 1)
+    std = torch.tensor(_CLIP_IMG_STD).view(1, 3, 1, 1)
+    normed = (raw_01 - mean) / std
+    np.save(tmp_path / "x_advs.npy", normed.numpy().astype(np.float32))
+
+    extract_and_save_embeddings(
+        tmp_path,
+        model_flag="audioclip",
+        modality="vision",
+        files=["x_advs.npy"],
+        device="cpu",
+        model=CaptureEncoder(),
+        unnorm_vision=True,
+        show_progress=False,
+    )
+    assert len(seen) == 1
+    assert torch.allclose(seen[0], raw_01, atol=1e-5)
+
+
+

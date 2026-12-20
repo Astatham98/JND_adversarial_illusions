@@ -203,6 +203,49 @@ class CalculateJND(nn.Module):
         return restore(jnd), {k: restore(v) for k, v in components.items()}
 
 
+def compute_jnd_bounds(
+    clean: Tensor,
+    jnd: Tensor,
+    *,
+    eps: float,
+    gamma: float = 1.0,
+    value_range: float = 1.0,
+    per_channel_max: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Precompute per-pixel (lower, upper) bounds for the JND-calibrated L_inf ball (Eqs. 8-10).
+
+    Calling this once per chunk and clamping candidates against the returned bounds avoids
+    repeating full-tensor validation syncs and bound recomputation on every attack query.
+    """
+    if not math.isfinite(eps) or eps < 0:
+        raise ValueError("eps must be finite and nonnegative")
+    if not math.isfinite(gamma) or not (0.0 <= gamma <= 1.0):
+        raise ValueError("gamma must lie in [0, 1]")
+    if value_range not in (1, 255):
+        raise ValueError("value_range must be 1 or 255")
+    if clean.ndim not in (3, 4):
+        raise ValueError("expected CHW or NCHW tensors")
+    for t in (clean, jnd):
+        if not t.is_floating_point() or not torch.isfinite(t).all():
+            raise ValueError("inputs must be finite floating tensors")
+        if t.shape != clean.shape or t.device != clean.device or t.dtype != clean.dtype:
+            raise ValueError("candidate, clean, and jnd must match shape, device, and dtype")
+    if (jnd < 0).any():
+        raise ValueError("jnd thresholds must be nonnegative")
+    if (clean < 0).any() or (clean > value_range).any():
+        raise ValueError("clean pixels outside valid range")
+
+    reduce_dims = (-2, -1) if per_channel_max else (-3, -2, -1)
+    jnd_max = jnd.amax(dim=reduce_dims, keepdim=True).clamp_min(torch.finfo(jnd.dtype).tiny)
+    # Eq. (8): rho = (JND / JND_max) * eps
+    # Eqs. (9)-(10): eps_jnd = (1 - gamma) * eps + gamma * rho
+    #                        = (1 + gamma * (JND / JND_max - 1)) * eps
+    eps_jnd = (1.0 + gamma * (jnd / jnd_max - 1.0)) * eps
+    lower = (clean - eps_jnd).clamp(min=0.0, max=value_range)
+    upper = (clean + eps_jnd).clamp(min=0.0, max=value_range)
+    return lower, upper
+
+
 def project_to_jnd(
     candidate: Tensor,
     clean: Tensor,
@@ -225,33 +268,25 @@ def project_to_jnd(
         per_channel_max: If True, compute JND_max per channel (H, W) instead of
             across the full image (C, H, W).
     """
-
-    if not math.isfinite(eps) or eps < 0:
-        raise ValueError("eps must be finite and nonnegative")
-    if not math.isfinite(gamma) or not (0.0 <= gamma <= 1.0):
-        raise ValueError("gamma must lie in [0, 1]")
-    if value_range not in (1, 255):
-        raise ValueError("value_range must be 1 or 255")
     if candidate.ndim not in (3, 4):
         raise ValueError("expected CHW or NCHW tensors")
-    for t in (candidate, clean, jnd):
-        if not t.is_floating_point() or not torch.isfinite(t).all():
-            raise ValueError("inputs must be finite floating tensors")
-        if t.shape != clean.shape or t.device != clean.device or t.dtype != clean.dtype:
-            raise ValueError("candidate, clean, and jnd must match shape, device, and dtype")
-    if (jnd < 0).any():
-        raise ValueError("jnd thresholds must be nonnegative")
-    if (clean < 0).any() or (clean > value_range).any():
-        raise ValueError("clean pixels outside valid range")
+    if not candidate.is_floating_point() or not torch.isfinite(candidate).all():
+        raise ValueError("inputs must be finite floating tensors")
+    if (
+        candidate.shape != clean.shape
+        or candidate.device != clean.device
+        or candidate.dtype != clean.dtype
+    ):
+        raise ValueError("candidate, clean, and jnd must match shape, device, and dtype")
 
-    reduce_dims = (-2, -1) if per_channel_max else (-3, -2, -1)
-    jnd_max = jnd.amax(dim=reduce_dims, keepdim=True).clamp_min(torch.finfo(jnd.dtype).tiny)
-    # Eq. (8): rho = (JND / JND_max) * eps
-    # Eqs. (9)-(10): eps_jnd = (1 - gamma) * eps + gamma * rho
-    #                        = (1 + gamma * (JND / JND_max - 1)) * eps
-    eps_jnd = (1.0 + gamma * (jnd / jnd_max - 1.0)) * eps
-    lower = (clean - eps_jnd).clamp(min=0.0, max=value_range)
-    upper = (clean + eps_jnd).clamp(min=0.0, max=value_range)
+    lower, upper = compute_jnd_bounds(
+        clean,
+        jnd,
+        eps=eps,
+        gamma=gamma,
+        value_range=value_range,
+        per_channel_max=per_channel_max,
+    )
     return torch.clamp(candidate, min=lower, max=upper)
 
 
@@ -379,6 +414,145 @@ def sample_patch_location(
         return int(center_h), int(center_w), float(flat_probs[flat_idx].item()), window_probs
 
     return int(center_h), int(center_w)
+
+
+class CachedPatchSampler:
+    """Cached, batched saliency-weighted patch sampler matching ``sample_patch_location``.
+
+    Precomputes normalized channel-averaged saliency once and caches the per-patch-size
+    probability table ``[B, (H - s + 1) * (W - s + 1)]`` in float32 on ``device`` (built in
+    float64 on first sight of each distinct ``s``). Sampling a whole active batch then takes
+    a single batched ``torch.multinomial`` call instead of ``B`` FP64 ``avg_pool2d`` calls
+    and ``5 * B`` blocking CUDA syncs per iteration.
+    """
+
+    def __init__(
+        self,
+        saliency: Tensor,
+        temperature: float = 1.0,
+        device=None,
+    ) -> None:
+        if saliency.ndim == 4:
+            sal = saliency.mean(dim=1, keepdim=True)  # [B, 1, H, W]
+        elif saliency.ndim == 3:
+            sal = saliency.unsqueeze(1)  # [B, 1, H, W]
+        else:
+            raise ValueError(
+                "CachedPatchSampler expects saliency with shape (B, C, H, W) or (B, H, W)."
+            )
+        if temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {temperature}")
+
+        self.device = torch.device(device) if device is not None else sal.device
+        self.temperature = float(temperature)
+        self.batch_size, _, self.h, self.w = sal.shape
+
+        # Compute per-example [0, 1] normalized saliency once in float64 on CPU/device
+        sal64 = sal.detach().to(device="cpu", dtype=torch.float64)
+        sal_min = sal64.amin(dim=(-2, -1), keepdim=True)
+        sal_max = sal64.amax(dim=(-2, -1), keepdim=True)
+        self._is_constant = torch.isclose(sal_min, sal_max).reshape(self.batch_size)  # [B]
+        denom = (sal_max - sal_min).clamp_min(1e-30)
+        self._sal_norm64 = torch.where(
+            self._is_constant.view(-1, 1, 1, 1),
+            torch.zeros_like(sal64),
+            (sal64 - sal_min) / denom,
+        )
+        self._cache: dict[int, tuple[Tensor, Tensor, int]] = {}
+
+    def _get_table(self, s: int) -> tuple[Tensor, Tensor, int]:
+        cached = self._cache.get(s)
+        if cached is not None:
+            return cached
+
+        if not (1 <= s <= self.h and 1 <= s <= self.w):
+            raise ValueError(
+                f"Patch size {s} is incompatible with saliency map of shape {(self.h, self.w)}."
+            )
+
+        out_h = self.h - s + 1
+        out_w = self.w - s + 1
+        n_windows = out_h * out_w
+
+        # Build exact float64 window distribution once per distinct s (<= ~10 times per run)
+        window_scores = F.avg_pool2d(self._sal_norm64, kernel_size=s, stride=1)  # [B, 1, out_h, out_w]
+        window_scores = torch.pow(
+            window_scores.clamp(min=0.0) + 1e-12,
+            1.0 / self.temperature,
+        ).reshape(self.batch_size, n_windows)
+        window_probs = window_scores / window_scores.sum(dim=1, keepdim=True)
+
+        if self._is_constant.any():
+            uniform = torch.full(
+                (1, n_windows),
+                1.0 / n_windows,
+                dtype=torch.float64,
+            )
+            window_probs = torch.where(
+                self._is_constant.unsqueeze(1),
+                uniform.expand_as(window_probs),
+                window_probs,
+            )
+
+        if not torch.all(torch.isfinite(window_probs)):
+            raise ValueError("Non-finite values in patch probability distribution.")
+        if not torch.all(window_probs >= 0):
+            raise ValueError("Negative values in patch probability distribution.")
+
+        # Cast to float32 and re-normalize cleanly, then precompute CDF once per s
+        # so per-iteration sampling is O(log N) searchsorted instead of O(N) multinomial cumsum.
+        probs_f32 = window_probs.to(dtype=torch.float32)
+        row_sums = probs_f32.sum(dim=1, keepdim=True)
+        bad_rows = row_sums <= 0
+        if bad_rows.any():
+            probs_f32 = torch.where(
+                bad_rows,
+                torch.full_like(probs_f32, 1.0 / n_windows),
+                probs_f32,
+            )
+            row_sums = probs_f32.sum(dim=1, keepdim=True)
+        probs_f32 = (probs_f32 / row_sums).to(self.device)
+        cdf_f32 = torch.cumsum(probs_f32, dim=1)
+        cdf_f32[:, -1] = 1.0
+
+        entry = (probs_f32, cdf_f32, out_w)
+        self._cache[s] = entry
+        return entry
+
+    def sample(
+        self,
+        s: int,
+        active_indices=None,
+        generator=None,
+    ) -> tuple[list[int], list[int]]:
+        """Sample ``(center_h, center_w)`` top-left coordinates for all active examples."""
+        _, cdf_all, n_cols = self._get_table(int(s))
+        if active_indices is None:
+            cdf = cdf_all
+        else:
+            idx = torch.as_tensor(active_indices, device=self.device)
+            cdf = cdf_all[idx]
+
+        u = torch.rand(
+            (cdf.shape[0], 1),
+            device=self.device,
+            dtype=cdf.dtype,
+            generator=generator,
+        )
+        flat_idx = (
+            torch.searchsorted(cdf, u, right=True)
+            .clamp_(max=cdf.shape[1] - 1)
+            .squeeze(-1)
+            .tolist()
+        )
+
+        hs: list[int] = []
+        ws: list[int] = []
+        for idx_val in flat_idx:
+            ch, cw = divmod(int(idx_val), n_cols)
+            hs.append(ch)
+            ws.append(cw)
+        return hs, ws
 
 
 if __name__ == "__main__":

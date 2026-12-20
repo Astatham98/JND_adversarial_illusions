@@ -45,9 +45,10 @@ class EmbeddingMLPProjector(nn.Module):
         )
 
     def forward(self, x: Tensor) -> Tensor:
-        out = self.net(x)
+        x_n = F.normalize(x.float(), dim=-1)
+        out = self.net(x_n)
         if self.use_residual:
-            out = out + x
+            out = out + x_n
         if self.normalize_output:
             out = F.normalize(out, dim=-1)
         return out
