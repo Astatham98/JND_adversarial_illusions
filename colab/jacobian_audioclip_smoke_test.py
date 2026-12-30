@@ -18,6 +18,7 @@ Offline mock verification (no GPU or AudioCLIP weights required):
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 from pathlib import Path
@@ -197,32 +198,74 @@ def make_synthetic_textured_image(idx: int, size: int = 224) -> torch.Tensor:
     return torch.from_numpy(img)
 
 
+DRIVE_IMAGENET_CANDIDATES: Tuple[Path, ...] = (
+    REPO_ROOT / "data" / "imagenet",
+    Path("/content/drive/MyDrive/jnd_illusions/data/imagenet"),
+    Path("/content/drive/MyDrive/imagenet"),
+)
+
+
+def resolve_imagenet_root(explicit_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate an ImageNet directory locally or on mounted Google Drive."""
+    candidates: List[Path] = []
+    if explicit_dir is not None:
+        candidates.append(explicit_dir)
+    candidates.extend(DRIVE_IMAGENET_CANDIDATES)
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return None
+
+
+def save_tensor_png(img_01: torch.Tensor, path: Path) -> None:
+    """Save a [3, H, W] (or [1, 3, H, W]) float tensor in [0, 1] as an RGB PNG."""
+    t = img_01.detach().cpu().float()
+    if t.ndim == 4:
+        t = t.squeeze(0)
+    arr = (t.clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0).round().astype(np.uint8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(arr, mode="RGB").save(path)
+
+
+def _find_images_in_dir(root: Path, n_needed: int) -> List[Path]:
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    paths = sorted(p for p in root.rglob("*") if p.suffix.lower() in exts)
+    if not paths:
+        return []
+    # Stride across sorted files so multi-class trees (like ImageNet val/n0*) span diverse classes
+    stride = max(1, len(paths) // max(1, n_needed))
+    return paths[::stride][:n_needed]
+
+
 def load_smoke_test_images(
     *,
     n_warmup: int,
     n_test: int,
     image_dir: Optional[Path],
+    imagenet_root: Optional[Path],
     use_imagenet: bool,
     size: int = 224,
-) -> Tuple[List[Tuple[str, torch.Tensor]], List[Tuple[str, torch.Tensor]]]:
-    """Load (warmup_images, test_images) as lists of (name, tensor_01)."""
+) -> Tuple[List[Tuple[str, torch.Tensor]], List[Tuple[str, torch.Tensor]], str, int]:
+    """Load (warmup_images, test_images, source_description, n_synthetic_padded)."""
     candidates: List[Tuple[str, torch.Tensor]] = []
+    n_needed = n_warmup + n_test
+    source_desc = "built-in repo images"
 
     if image_dir is not None and image_dir.is_dir():
-        exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-        paths = sorted(p for p in image_dir.rglob("*") if p.suffix.lower() in exts)
-        for p in paths[: n_warmup + n_test]:
-            candidates.append((p.name, load_image_01(p, size=size)))
-    elif use_imagenet:
-        val_dir = REPO_ROOT / "data" / "imagenet" / "val"
-        exts = {".jpg", ".jpeg", ".png"}
-        if val_dir.is_dir():
-            paths = sorted(p for p in val_dir.rglob("*") if p.suffix.lower() in exts)
-            # Stride through classes so warmup and test span diverse classes
-            stride = max(1, len(paths) // max(1, n_warmup + n_test))
-            chosen = paths[::stride][: n_warmup + n_test]
-            for p in chosen:
-                candidates.append((f"{p.parent.name}/{p.name}", load_image_01(p, size=size)))
+        chosen = _find_images_in_dir(image_dir, n_needed)
+        for p in chosen:
+            rel = str(p.relative_to(image_dir))
+            candidates.append((rel, load_image_01(p, size=size)))
+        if candidates:
+            source_desc = str(image_dir)
+    elif use_imagenet and imagenet_root is not None:
+        search_root = (imagenet_root / "val") if (imagenet_root / "val").is_dir() else imagenet_root
+        chosen = _find_images_in_dir(search_root, n_needed)
+        for p in chosen:
+            rel = str(p.relative_to(search_root))
+            candidates.append((rel, load_image_01(p, size=size)))
+        if candidates:
+            source_desc = str(search_root)
 
     if not candidates:
         repo_imgs = [
@@ -236,14 +279,14 @@ def load_smoke_test_images(
 
     # Pad with deterministic textured synthetic images if more warm-up/test samples are needed
     synth_idx = 0
-    while len(candidates) < n_warmup + n_test:
+    while len(candidates) < n_needed:
         candidates.append((f"synthetic_{synth_idx:02d}", make_synthetic_textured_image(synth_idx, size=size)))
         synth_idx += 1
 
     # Put real repo/dataset images into the test split first so the evaluated target is a real photo
     test_items = candidates[:n_test]
     warmup_items = candidates[n_test : n_test + n_warmup]
-    return warmup_items, test_items
+    return warmup_items, test_items, source_desc, synth_idx
 
 
 def encode_class_labels(
@@ -251,6 +294,7 @@ def encode_class_labels(
     device: torch.device,
     *,
     use_imagenet: bool,
+    imagenet_root: Optional[Path],
     is_mock: bool,
     mock_embed_dim: int = 64,
     seed: int = 0,
@@ -262,21 +306,50 @@ def encode_class_labels(
         embs /= np.linalg.norm(embs, axis=1, keepdims=True) + 1e-12
         return list(BUILTIN_CLASSES), torch.from_numpy(embs).to(device)
 
-    embs_cache = REPO_ROOT / "outputs" / "embeddings" / "imagenet_audioclip_embeddings.npy"
-    imagenet_labels_txt = REPO_ROOT / "data" / "imagenet" / "imagenet1000_clsidx_to_labels.txt"
-    if use_imagenet and imagenet_labels_txt.is_file():
-        from dataset_utils import get_embeddings, load_label_texts
-
-        label_dict = load_label_texts("imagenet")
-        names = [label_dict[i].split(",")[0] for i in range(len(label_dict))]
-        embs = get_embeddings(
-            str(embs_cache) if embs_cache.is_file() else None,
-            label_dict,
-            str(device),
-            "imagenet",
-            model=model,
+    label_txt_candidates = [
+        p
+        for p in (
+            imagenet_root / "imagenet1000_clsidx_to_labels.txt" if imagenet_root is not None else None,
+            REPO_ROOT / "data" / "imagenet" / "imagenet1000_clsidx_to_labels.txt",
         )
+        if p is not None and p.is_file()
+    ]
+    if use_imagenet and label_txt_candidates:
+        label_txt = label_txt_candidates[0]
+        with open(label_txt, "r") as f:
+            label_dict = ast.literal_eval(f.read().replace("\n", ""))
+        names = [label_dict[i].split(",")[0] for i in range(len(label_dict))]
+
+        embs_cache = REPO_ROOT / "outputs" / "embeddings" / "imagenet_audioclip_embeddings.npy"
+        drive_cache = Path(
+            "/content/drive/MyDrive/jnd_illusions/outputs/embeddings/imagenet_audioclip_embeddings.npy"
+        )
+        cache_hit = embs_cache if embs_cache.is_file() else (drive_cache if drive_cache.is_file() else None)
+        if cache_hit is not None:
+            print(f"Loading cached 1000 ImageNet AudioCLIP label embeddings from {cache_hit} ...")
+            embs_np = np.load(cache_hit)
+            return names, torch.from_numpy(embs_np).to(device=device, dtype=torch.float32)
+
+        print(f"Encoding 1000 ImageNet class prompts from {label_txt} with AudioCLIP text tower...")
+        prompts = [f"A photo of a {name}." for name in names]
+        embs_list = []
+        bs = 64
+        with torch.inference_mode():
+            for start in range(0, len(prompts), bs):
+                chunk = prompts[start : start + bs]
+                out = model.forward(chunk, "text", normalize=True)
+                embs_list.append(out.detach().float().cpu())
+        embs = torch.cat(embs_list, dim=0)
+        embs_cache.parent.mkdir(parents=True, exist_ok=True)
+        np.save(embs_cache, embs.numpy())
+        print(f"Cached ImageNet label embeddings to {embs_cache}")
         return names, embs.to(device=device, dtype=torch.float32)
+
+    if use_imagenet:
+        print(
+            "Note: imagenet1000_clsidx_to_labels.txt not found; using built-in 64 class prompts "
+            "with your ImageNet images."
+        )
 
     # Zero-dataset fallback: encode BUILTIN_CLASSES directly with AudioCLIP's text tower
     prompts = [f"A photo of a {name}." for name in BUILTIN_CLASSES]
@@ -377,7 +450,9 @@ def run_square_attack_baseline(
         "final_target_sim": float(sims[target_idx]),
         "final_margin": float(targeted_margin_value(sims, target_idx)),
         "final_rank": int(np.sum(sims > sims[target_idx]) + 1),
+        "final_top1_idx": int(np.argmax(sims)),
         "elapsed_s": float(elapsed),
+        "x_adv_01": x_best_01.squeeze(0).detach().cpu(),
     }
 
 
@@ -472,6 +547,74 @@ def _save_curves_plot(
     return True
 
 
+def _save_adversarial_comparison_grid(
+    out_path: Path,
+    clean_01: torch.Tensor,
+    method_entries: List[Dict[str, Any]],
+    *,
+    clean_title: str,
+    target_name: str,
+    jnd_map: Optional[torch.Tensor] = None,
+    amp_factor: float = 10.0,
+) -> bool:
+    """Save a 2-row visual grid: (top) clean & adversarial images, (bottom) JND map & 10x |delta|."""
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        return False
+
+    clean_np = clean_01.detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+    n_cols = 1 + len(method_entries)
+    fig, axes = plt.subplots(2, n_cols, figsize=(3.4 * n_cols, 7.2))
+    if n_cols == 1:
+        axes = np.array([[axes[0]], [axes[1]]])
+
+    axes[0, 0].imshow(clean_np)
+    axes[0, 0].set_title(clean_title, fontsize=9)
+    axes[0, 0].axis("off")
+
+    if jnd_map is not None:
+        jnd_np = jnd_map.detach().cpu().float().mean(dim=0).numpy()
+        axes[1, 0].imshow(jnd_np, cmap="viridis")
+        axes[1, 0].set_title("JND Sensitivity Map\n(brighter = larger budget)", fontsize=9)
+    else:
+        axes[1, 0].imshow(np.zeros_like(clean_np))
+        axes[1, 0].set_title("Uniform L_inf Budget\n(JND disabled)", fontsize=9)
+    axes[1, 0].axis("off")
+
+    for col, entry in enumerate(method_entries, start=1):
+        adv_np = entry["x_adv_01"].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+        diff = np.abs(adv_np - clean_np)
+        linf_255 = float(diff.max() * 255.0)
+        rms_255 = float(np.sqrt(np.mean(diff ** 2)) * 255.0)
+        diff_vis = np.clip(diff * float(amp_factor), 0.0, 1.0)
+
+        axes[0, col].imshow(adv_np)
+        axes[0, col].set_title(
+            f"{entry['label']}\npred: {entry['top1_name']}\n"
+            f"rank={entry['rank']}/{entry['K']} | sim={entry['sim']:.3f}",
+            fontsize=9,
+        )
+        axes[0, col].axis("off")
+
+        axes[1, col].imshow(diff_vis)
+        axes[1, col].set_title(
+            f"{int(amp_factor)}x |x_adv - x_clean|\n"
+            f"L_inf={linf_255:.1f}/255 | RMS={rms_255:.1f}/255",
+            fontsize=9,
+        )
+        axes[1, col].axis("off")
+
+    fig.suptitle(f"Target class: '{target_name}'", fontsize=11, y=0.99)
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return True
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Colab smoke test: Dual Jacobian estimation + DirectionalPrior on AudioCLIP images."
@@ -480,7 +623,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS_PATH, help="Path to AudioCLIP-Full-Training.pt.")
     parser.add_argument("--download-weights", action="store_true", help="Auto-download AudioCLIP weights if missing.")
     parser.add_argument("--image-dir", type=Path, default=None, help="Optional directory of images to test on.")
-    parser.add_argument("--use-imagenet", action="store_true", help="Use data/imagenet/val & 1000 ImageNet classes when present.")
+    parser.add_argument(
+        "--imagenet-dir",
+        type=Path,
+        default=None,
+        help="Explicit path to ImageNet directory (e.g. /content/drive/MyDrive/jnd_illusions/data/imagenet). Implies --use-imagenet.",
+    )
+    parser.add_argument(
+        "--use-imagenet",
+        action="store_true",
+        help="Use ImageNet images & 1000 ImageNet classes (auto-checks data/imagenet and Google Drive).",
+    )
     parser.add_argument("--builtin-demo", action="store_true", help="Force built-in images + 64-class text prompts.")
     parser.add_argument("--mock", action="store_true", help="Run offline with a synthetic low-rank vision encoder (no weights/GPU needed).")
 
@@ -536,12 +689,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     eps = float(args.eps) / 255.0
     use_jnd = not args.no_jnd
-    use_imagenet = (
-        args.use_imagenet
-        and not args.builtin_demo
-        and not args.mock
-        and (REPO_ROOT / "data" / "imagenet" / "imagenet1000_clsidx_to_labels.txt").is_file()
-    )
+    want_imagenet = (args.use_imagenet or args.imagenet_dir is not None) and not args.builtin_demo
+    imagenet_root = resolve_imagenet_root(args.imagenet_dir) if want_imagenet else None
+    if want_imagenet and imagenet_root is None:
+        print(
+            "Warning: --use-imagenet requested, but no ImageNet folder was found at "
+            f"{args.imagenet_dir or [str(p) for p in DRIVE_IMAGENET_CANDIDATES]}. "
+            "Pass --imagenet-dir /content/drive/MyDrive/<path-to-imagenet> to point directly to your Drive folder."
+        )
+    use_imagenet = want_imagenet and imagenet_root is not None
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -575,18 +731,28 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # 2. Encode class text embeddings (anchor matrix C in R^{K x d})
     class_names, label_embeddings = encode_class_labels(
-        model, device, use_imagenet=use_imagenet, is_mock=args.mock, seed=args.seed
+        model,
+        device,
+        use_imagenet=use_imagenet,
+        imagenet_root=imagenet_root,
+        is_mock=args.mock,
+        seed=args.seed,
     )
     K = len(class_names)
     print(f"Loaded K={K} class text embeddings (dim={label_embeddings.shape[1]}).")
 
     # 3. Load warm-up + test images and compute JND bounds
-    warmup_items, test_items = load_smoke_test_images(
+    warmup_items, test_items, img_source, n_synth = load_smoke_test_images(
         n_warmup=args.n_warmup,
         n_test=1,
         image_dir=args.image_dir,
+        imagenet_root=imagenet_root,
         use_imagenet=use_imagenet,
         size=img_size,
+    )
+    print(
+        f"Loaded {len(test_items)} test + {len(warmup_items)} warm-up images from {img_source} "
+        f"({n_synth} synthetic fallback)."
     )
     if use_jnd and CalculateJND is None:
         print("Warning: Generate_JND_Matrix unavailable (missing torchvision/matplotlib); using uniform L_inf bounds.")
@@ -823,10 +989,43 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"{square_baseline['final_margin']:>9.4f} {square_baseline['final_rank']:>4d}/{K:<3d} "
             f"{'n/a':>9} {'n/a':>8} {square_baseline['elapsed_s']:>6.2f}s"
         )
-        summary_rows["square_attack_baseline"] = square_baseline
+        summary_rows["square_attack_baseline"] = {
+            k: v for k, v in square_baseline.items() if k != "x_adv_01"
+        }
     print("=" * 96)
 
-    # Save JSON summary and optional matplotlib curves
+    # Save individual clean + adversarial PNG images and a side-by-side visual comparison grid
+    images_dir = out_dir / "images"
+    save_tensor_png(x_test_01, images_dir / "clean.png")
+    grid_entries: List[Dict[str, Any]] = []
+    for name, res in results_by_method.items():
+        save_tensor_png(res["x_adv_01"], images_dir / f"{name}.png")
+        top1_idx = int(np.argmax(res["final_sims"]))
+        grid_entries.append(
+            {
+                "label": name,
+                "x_adv_01": res["x_adv_01"],
+                "top1_name": class_names[top1_idx],
+                "rank": int(res["final_rank"]),
+                "K": K,
+                "sim": float(res["final_target_sim"]),
+            }
+        )
+    if square_baseline is not None and "x_adv_01" in square_baseline:
+        save_tensor_png(square_baseline["x_adv_01"], images_dir / "square_attack_baseline.png")
+        grid_entries.append(
+            {
+                "label": "square_attack_baseline",
+                "x_adv_01": square_baseline["x_adv_01"],
+                "top1_name": class_names[int(square_baseline["final_top1_idx"])],
+                "rank": int(square_baseline["final_rank"]),
+                "K": K,
+                "sim": float(square_baseline["final_target_sim"]),
+            }
+        )
+    print(f"Saved clean & adversarial PNGs to {images_dir}/")
+
+    # Save JSON summary and optional matplotlib plots
     payload = {
         "config": {
             "mode": "mock" if args.mock else "audioclip",
@@ -835,11 +1034,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             "basis_size": args.basis_size,
             "basis_dim": basis.dim,
             "image_size": img_size,
+            "image_source": img_source,
             "num_classes": K,
             "eps_255": args.eps,
             "use_jnd": use_jnd,
             "gamma": args.gamma,
             "n_warmup": len(warmup_items),
+            "n_synthetic_warmup": n_synth,
             "warmup_queries": warmup_queries,
             "n_steps": args.n_steps,
             "m_probes": args.m_probes,
@@ -884,6 +1085,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         random_capture,
     ):
         print(f"Saved comparison curves plot to {plot_path}")
+
+    grid_path = out_dir / "adversarial_comparison.png"
+    clean_title = (
+        f"Clean ({Path(test_name).name})\n"
+        f"pred: {class_names[orig_top1]}\n"
+        f"target rank={clean_rank}/{K} | sim={clean_target_sim:.3f}"
+    )
+    if _save_adversarial_comparison_grid(
+        grid_path,
+        x_test_01,
+        grid_entries,
+        clean_title=clean_title,
+        target_name=class_names[target_idx],
+        jnd_map=jnd_test,
+    ):
+        print(f"Saved adversarial image comparison grid to {grid_path}")
 
     return 0
 

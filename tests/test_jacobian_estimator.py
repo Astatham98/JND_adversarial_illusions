@@ -342,13 +342,25 @@ def test_vision_cosine_oracle_and_bounded_attack():
 
 
 def test_colab_smoke_test_cli_mock(tmp_path: Path):
+    from PIL import Image
     from colab import jacobian_audioclip_smoke_test as smoke
 
+    # Create a miniature ImageNet-like directory tree to verify --imagenet-dir loading
+    fake_imagenet = tmp_path / "fake_imagenet"
+    for synset_i in range(4):
+        d = fake_imagenet / "val" / f"n0144076{synset_i}"
+        d.mkdir(parents=True, exist_ok=True)
+        arr = np.full((40, 40, 3), 40 + 40 * synset_i, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(d / f"img_{synset_i}.png")
+
+    out_dir = tmp_path / "out"
     rc = smoke.main(
         [
             "--mock",
             "--no-jnd",
             "--no-square-baseline",
+            "--imagenet-dir",
+            str(fake_imagenet),
             "--image-size",
             "32",
             "--basis",
@@ -368,9 +380,16 @@ def test_colab_smoke_test_cli_mock(tmp_path: Path):
             "--val-probes",
             "4",
             "--output-dir",
-            str(tmp_path),
+            str(out_dir),
         ]
     )
     assert rc == 0
-    assert (tmp_path / "summary.json").is_file()
-    assert (tmp_path / "warmed_prior.npz").is_file()
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "warmed_prior.npz").is_file()
+    for fname in (
+        "clean.png",
+        "isotropic_jacobian.png",
+        "online_prior_jacobian.png",
+        "cross_run_prior_jacobian.png",
+    ):
+        assert (out_dir / "images" / fname).is_file()
